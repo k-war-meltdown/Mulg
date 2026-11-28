@@ -56,6 +56,15 @@ public final class ActionDispatcher {
     var hasActiveGameplayTouches: Bool {
         layerActions.values.contains { $0.contains { $0.hasActiveGameplayTouch } }
     }
+    /// The mouse-look finger while it has only just started, so key touches can wait for it.
+    var newViewFinger: Int? {
+        for action in layerActions[mouseViewLayer ?? 0] ?? [] {
+            guard let camera = action as? CameraAction, let registration = camera.mouseViewRegistration,
+                  ownsMouseView(registration) else { continue }
+            return camera.newViewFinger
+        }
+        return nil
+    }
 
     public init() {}
     public var actions: [any MulgAction] { layerActions.keys.sorted().flatMap { layerActions[$0] ?? [] } }

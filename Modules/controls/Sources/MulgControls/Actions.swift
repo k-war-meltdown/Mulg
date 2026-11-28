@@ -150,6 +150,9 @@ public class ButtonAction: MulgAction {
     private var resizeSettling = false
     private var resumeTask: Task<Void, Never>?
     var hudAvailable = true
+    /// Finds a mouse-look finger that has just started; see `beginAfterNewViewFinger`.
+    private weak var viewDispatcher: ActionDispatcher?
+    private var viewWaitTask: Task<Void, Never>?
 
     public var isButtonLike: Bool { true }
     public var hasActiveGameplayTouch: Bool { touchID != nil }
@@ -178,6 +181,8 @@ public class ButtonAction: MulgAction {
     }
 
     func cancelContacts() {
+        viewWaitTask?.cancel()
+        viewWaitTask = nil
         injector.cancel(&touchID, at: point)
         cancelShapeContacts(shapePoints)
     }
@@ -211,6 +216,7 @@ public class ButtonAction: MulgAction {
         self.point = geometry.point
         self.keyName = element.keyName
         self.toggles = element.toggle ?? false
+        viewDispatcher = dispatcher
         tapDuration = element.tapDurationMilliseconds.flatMap { $0.isFinite && $0 > 0 ? min(250, max(16, $0)) : nil }
         // Upstream registers controller buttons (default code) by their stored name and keys by
         // the name of their code.
@@ -297,28 +303,76 @@ public class ButtonAction: MulgAction {
             if held && touchID == nil { held = false }
             return
         }
-        if let tapDuration {
+        if tapDuration != nil {
             guard tapKeyDown != pressed else { return }
             tapKeyDown = pressed
             // Key-up does not truncate the touch before a game frame can sample it.
-            guard pressed, touchID == nil, !liveResizing, !resizeSettling else { return }
-            contact(.began)
-            guard let contactID = touchID else { return }
-            tapTask = Task { @MainActor [weak self, tapDuration, contactID] in
-                // The tap's length counts from when UIKit has the touch, not from when it was queued.
-                guard let injector = self?.injector else { return }
-                let delivered = await injector.waitForBegin(contactID, timeout: .seconds(2))
-                guard !Task.isCancelled, let self, self.touchID == contactID else { return }
-                if !delivered { self.invalidate(); return }
-                try? await Task.sleep(for: .milliseconds(tapDuration))
-                guard !Task.isCancelled, self.touchID == contactID else { return }
-                self.tapTask = nil
-                self.contact(.ended)
-            }
+            guard pressed, touchID == nil, viewWaitTask == nil, !liveResizing, !resizeSettling else { return }
+            beginAfterNewViewFinger { $0.startTap() }
         } else {
             held = pressed
             guard !liveResizing, !resizeSettling else { return }
-            contact(pressed ? .began : .ended)
+            if pressed {
+                beginAfterNewViewFinger { button in
+                    button.contact(.began)
+                    // Let go while it waited: still a short press, so the key is not lost.
+                    if !button.held { button.endAfterDelivery() }
+                }
+            } else if viewWaitTask == nil {
+                contact(.ended)
+            }
+        }
+    }
+
+    private func startTap() {
+        guard let tapDuration, touchID == nil, !liveResizing, !resizeSettling else { return }
+        contact(.began)
+        guard let contactID = touchID else { return }
+        tapTask = Task { @MainActor [weak self, tapDuration, contactID] in
+            // The tap's length counts from when UIKit has the touch, not from when it was queued.
+            guard let injector = self?.injector else { return }
+            let delivered = await injector.waitForBegin(contactID, timeout: .seconds(2))
+            guard !Task.isCancelled, let self, self.touchID == contactID else { return }
+            if !delivered { self.invalidate(); return }
+            try? await Task.sleep(for: .milliseconds(tapDuration))
+            guard !Task.isCancelled, self.touchID == contactID else { return }
+            self.tapTask = nil
+            self.contact(.ended)
+        }
+    }
+
+    private func endAfterDelivery() {
+        guard let contactID = touchID else { return }
+        tapTask?.cancel()
+        tapTask = Task { @MainActor [weak self, contactID] in
+            guard let injector = self?.injector else { return }
+            _ = await injector.waitForBegin(contactID, timeout: .seconds(2))
+            guard !Task.isCancelled, let self, self.touchID == contactID, !self.held else { return }
+            self.tapTask = nil
+            self.contact(.ended)
+        }
+    }
+
+    /// How long a key's touch waits after a new mouse-look finger reached the game.
+    static let newViewFingerSettle: Duration = .milliseconds(33)
+
+    /// Mashed keys used to stop mouse look (2026-11-28 user report). When the camera finger
+    /// (re)starts, a key touch that begins in the same game event or frame makes the game (Genshin)
+    /// treat the new finger as part of a skill press rather than a view drag, so the camera stopped
+    /// turning until every key was let go. A key pressed just then waits until the view finger has
+    /// reached the game and had about two frames, then touches as usual. The mouse look itself is
+    /// unchanged; every other key press starts its touch at once.
+    private func beginAfterNewViewFinger(_ start: @escaping @MainActor @Sendable (ButtonAction) -> Void) {
+        guard let view = viewDispatcher?.newViewFinger else { start(self); return }
+        viewWaitTask?.cancel()
+        viewWaitTask = Task { @MainActor [weak self, view] in
+            guard let injector = self?.injector else { return }
+            _ = await injector.waitForBegin(view, timeout: .milliseconds(150))
+            try? await Task.sleep(for: Self.newViewFingerSettle)
+            guard !Task.isCancelled, let self else { return }
+            self.viewWaitTask = nil
+            guard !self.liveResizing, !self.resizeSettling else { return }
+            start(self)
         }
     }
 
@@ -788,6 +842,28 @@ public final class SwipeAction {
     static let minimumEvents = 16
 
     var isTouching: Bool { touchID != nil }
+    /// The finger's id from its begin until the game has had it for `newFingerWindow`.
+    var newFinger: Int? {
+        guard let touchID else { return nil }
+        guard injector.hasDeliveredBegin(touchID) else { return touchID }
+        guard deliveredFinger == touchID, let delivered = deliveredAt,
+              delivered.duration(to: .now) < Self.newFingerWindow else { return nil }
+        return touchID
+    }
+    private var deliveredFinger: Int?
+    private var deliveredAt: ContinuousClock.Instant?
+    static let newFingerWindow: Duration = .milliseconds(33)
+
+    /// Notes when a new finger reached the game, for `newFinger`. Observes only.
+    private func noteDelivery(of finger: Int) {
+        deliveredFinger = nil
+        deliveredAt = nil
+        Task { @MainActor [weak self, injector = self.injector, finger] in
+            guard await injector.waitForBegin(finger, timeout: .seconds(1)), let self, self.touchID == finger else { return }
+            self.deliveredFinger = finger
+            self.deliveredAt = .now
+        }
+    }
 
     init(injector: any TouchInjecting, liftsWhenIdle: Bool = true, metrics: @escaping () -> ScreenMetrics) {
         self.injector = injector
@@ -813,7 +889,8 @@ public final class SwipeAction {
             location = origin
             counter = 0
             injector.touch(&touchID, at: location, phase: .began)
-            guard touchID != nil else { return }
+            guard let finger = touchID else { return }
+            noteDelivery(of: finger)
             if liftsWhenIdle { startIdleCheck() }
         }
         var scaledX = dx
@@ -971,6 +1048,9 @@ public final class CameraAction: MulgAction {
     }
 
     func gameplayInteractionFinished() { renewAfterGameplay = move.isTouching }
+
+    /// The view finger while it has only just started (read by key presses; changes nothing here).
+    var newViewFinger: Int? { move.newFinger }
 
     /// Scroll to zoom: a two-finger pinch at the screen centre (PinchZoom).
     func zoom(dy: CGFloat) {
