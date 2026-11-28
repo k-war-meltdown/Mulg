@@ -137,6 +137,8 @@ struct HookLifetimeTests {
             static id next_output;
             static id acquire_output(id layer, SEL selector) { return next_output; }
             int main(void) { @autoreleasepool {
+                // These checks inject MetalFX state directly, without a source layer from set_upscaling_layer.
+                atomic_store(&mulg_upscaling_used, true);
                 FixtureDrawable *replacement = [FixtureDrawable new]; replacement.presentedTime = 12.5;
                 __weak FixtureDrawable *original;
                 __block int called = 0;
