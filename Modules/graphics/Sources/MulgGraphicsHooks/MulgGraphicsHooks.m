@@ -123,6 +123,23 @@ static char kJITFrameKey;
 static char kInitialDeviceStateKey;
 static __thread int mulg_in_own_submission;
 
+/// Set before the first MetalFX source layer exists and never cleared. Until then no drawable or
+/// layer can carry upscaling state (replacement, pending buffer, forwarded handlers, wrapped
+/// source), so the per-frame present paths skip those lookups. Each objc_getAssociatedObject takes
+/// the process-wide associations lock; with MetalFX off (the default, and every 4K/5K native
+/// render) they always found nothing.
+static _Atomic(bool) mulg_upscaling_used;
+static inline BOOL upscaling_used(void) {
+    return atomic_load_explicit(&mulg_upscaling_used, memory_order_acquire);
+}
+/// Live MulgJITFrame objects. Zero means no command buffer or drawable carries kJITFrameKey, so a
+/// commit (many per frame, most without a frame) skips the associated-object lookup entirely.
+/// Raised before a frame is attached and lowered in its dealloc, so it never undercounts.
+static _Atomic(intptr_t) mulg_live_jit_frames;
+static inline BOOL jit_frames_live(void) {
+    return atomic_load_explicit(&mulg_live_jit_frames, memory_order_acquire) != 0;
+}
+
 @interface MulgLayerOwner : NSObject
 @property(nonatomic, weak) CAMetalLayer *layer;
 @end
@@ -238,14 +255,23 @@ static id discover_drawable(id drawable) {
         if (!atomic_load_explicit(&game_drawable_seen, memory_order_relaxed))
             atomic_store_explicit(&game_drawable_seen, true, memory_order_relaxed);
         install_drawable(object_getClass(drawable));
-        MulgPendingFrame *previous;
+        MulgPendingFrame *previous = nil;
+        // Upscaling keys exist only once a MetalFX source layer was made, and the JIT key only
+        // while a frame object is alive; clearing a key that cannot exist still takes the
+        // process-wide associations lock, five or six times per frame.
+        BOOL upscaled = upscaling_used();
+        BOOL jitFrames = jit_frames_live();
         @synchronized (mulg_lock(drawable)) {
-            previous = objc_getAssociatedObject(drawable, &kPendingBufferKey);
+            if (upscaled) previous = objc_getAssociatedObject(drawable, &kPendingBufferKey);
             objc_setAssociatedObject(drawable, &kAcquisitionKey, [NSObject new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            void *keys[] = { &kReportedFrameKey, &kInterceptedKey, &kReplacementKey,
-                &kPresentedHandlersKey, &kPresentedTimeKey, &kPendingBufferKey, &kClassicPresentKey, &kJITFrameKey };
-            for (NSUInteger index = 0; index < sizeof(keys) / sizeof(keys[0]); index++) {
-                objc_setAssociatedObject(drawable, keys[index], nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(drawable, &kReportedFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(drawable, &kClassicPresentKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (jitFrames) objc_setAssociatedObject(drawable, &kJITFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (upscaled) {
+                void *keys[] = { &kInterceptedKey, &kReplacementKey, &kPresentedHandlersKey, &kPresentedTimeKey, &kPendingBufferKey };
+                for (NSUInteger index = 0; index < sizeof(keys) / sizeof(keys[0]); index++) {
+                    objc_setAssociatedObject(drawable, keys[index], nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
             }
         }
         discard_pending(previous);
@@ -543,7 +569,7 @@ static void note_presentation_path(id drawable, BOOL supported) {
     if (![drawable respondsToSelector:@selector(layer)]) return;
     CAMetalLayer *layer = physical_layer(drawable);
     supported = supported && drawable_callbacks_ready(drawable);
-    if (objc_getAssociatedObject(layer, &kWrappedSourceKey)) {
+    if (upscaling_used() && objc_getAssociatedObject(layer, &kWrappedSourceKey)) {
         if (!supported && is_source_drawable(drawable)) {
             CAMetalLayer *output = mulg_upscaling_layer;
             if (output) [current_delegate() layerUsesUnsupportedPresentPath:output];
@@ -594,6 +620,8 @@ void mulg_graphics_set_upscaling_layer(CAMetalLayer *layer) {
     objc_setAssociatedObject(layer, &kFramebufferOnlyKey, @(layer.framebufferOnly), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     layer.framebufferOnly = NO;
 
+    // Published before any source layer, drawable or replacement can exist (see upscaling_used).
+    atomic_store_explicit(&mulg_upscaling_used, true, memory_order_release);
     // Never in a layer tree: only its drawables are used, as the game's small frames.
     CAMetalLayer *source = [CAMetalLayer layer];
     MulgLayerOwner *owner = [MulgLayerOwner new];
@@ -823,7 +851,11 @@ static BOOL is_main_drawable(id drawable) {
 /// An owned override leaves the thread's requested QoS intact. End it on every exit path,
 /// including exceptions; disabling the option never waits for another present on this thread.
 static pthread_override_t begin_render_priority(id drawable) {
+    // A thread that already asked for user-interactive QoS (the main thread, where many engines
+    // render) gains nothing from an override; skip its start/end kernel calls, up to three
+    // pairs per frame, and the layer lookups below.
     if (!drawable || mulg_in_own_submission || !mulg_graphics_current_config().raiseRenderThreadPriority
+        || qos_class_self() == QOS_CLASS_USER_INTERACTIVE
         || (!is_main_drawable(drawable) && !is_source_drawable(drawable))) return NULL;
     return pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
 }
@@ -1082,9 +1114,12 @@ static MulgFrameTiming *watch_frame(id shown, MulgGraphicsConfig config, CFTimeI
 }
 @end
 @implementation MulgJITFrame
+- (void)dealloc { atomic_fetch_sub_explicit(&mulg_live_jit_frames, 1, memory_order_release); }
 @end
 
 static void mark_jit_frame(id owner, id drawable) {
+    // Counted before it can be attached anywhere, so jit_frames_live() never misses it.
+    atomic_fetch_add_explicit(&mulg_live_jit_frames, 1, memory_order_seq_cst);
     MulgJITFrame *frame = [MulgJITFrame new];
     frame->_drawable = drawable;
     frame->_acquisition = objc_getAssociatedObject(drawable, &kAcquisitionKey);
@@ -1101,7 +1136,8 @@ static void mark_jit_frame(id owner, id drawable) {
 static void jit_presented(id owner) {
     // Most commits carry no frame. A frame is attached on the presenting path before this commit,
     // on its thread, so an unlocked look is enough to skip creating a lock object per command buffer.
-    if (!objc_getAssociatedObject(owner, &kJITFrameKey)) return;
+    // With no frame alive anywhere, not even that look (it takes the process-wide associations lock).
+    if (!jit_frames_live() || !objc_getAssociatedObject(owner, &kJITFrameKey)) return;
     MulgJITFrame *frame;
     @synchronized (mulg_lock(owner)) {
         frame = objc_getAssociatedObject(owner, &kJITFrameKey);
@@ -1110,7 +1146,8 @@ static void jit_presented(id owner) {
     if (!frame) return;
     id drawable = frame->_drawable;
     if (!drawable || frame->_acquisition != objc_getAssociatedObject(drawable, &kAcquisitionKey)) return;
-    if (objc_getAssociatedObject(physical_layer(drawable), &kWrappedSourceKey) && !is_source_drawable(drawable)) return;
+    if (upscaling_used() && objc_getAssociatedObject(physical_layer(drawable), &kWrappedSourceKey)
+        && !is_source_drawable(drawable)) return;
     os_unfair_lock_lock(&jit_lock);
     BOOL current = atomic_load(&mulg_main_address) == frame->_surface && frame->_generation == jit.generation;
     os_unfair_lock_unlock(&jit_lock);
@@ -1545,6 +1582,10 @@ CFTimeInterval mulg_graphics_pace(id drawable, CFTimeInterval value, BOOL atTime
 /// replacement's own present hooks cap it. A source drawable that never went through an upscale
 /// can't be upscaled, and is reported.
 static BOOL skip_present(id drawable, SEL how, CFTimeInterval value) {
+    // Every present of every frame comes here. Without a MetalFX source layer ever made there is
+    // no source, replacement or pending frame, and the answer is always NO: skip the per-drawable
+    // lock and the four associated-object lookups.
+    if (!upscaling_used()) return NO;
     @synchronized (mulg_lock(drawable)) {
         MulgPendingFrame *frame = objc_getAssociatedObject(drawable, &kPendingBufferKey);
         if (frame != nil && frame->_encoding) {
@@ -1594,7 +1635,7 @@ static CFTimeInterval drawable_pace(id drawable, CFTimeInterval value, BOOL atTi
 static void track_direct_frame(id drawable) {
     if (!mulg_in_own_submission && is_main_drawable(drawable)
         && !objc_getAssociatedObject(drawable, &kClassicPresentKey)
-        && !objc_getAssociatedObject(drawable, &kJITFrameKey)) mark_jit_frame(drawable, drawable);
+        && (!jit_frames_live() || !objc_getAssociatedObject(drawable, &kJITFrameKey))) mark_jit_frame(drawable, drawable);
 }
 
 static void mulg_drawable_present(id self, SEL _cmd) {
@@ -1670,7 +1711,8 @@ static void mulg_drawable_present_after_duration(id self, SEL _cmd, CFTimeInterv
 /// Only source drawables keep their handlers: they are the only ones replaced. A handler added
 /// after the upscale (on Metal 4, between signalDrawable: and present) goes to the replacement.
 static void mulg_add_presented_handler(id self, SEL _cmd, MTLDrawablePresentedHandler handler) {
-    if (handler != nil && (is_source_drawable(self) || objc_getAssociatedObject(self, &kReplacementKey) != nil)) {
+    if (handler != nil && upscaling_used()
+        && (is_source_drawable(self) || objc_getAssociatedObject(self, &kReplacementKey) != nil)) {
         id<CAMetalDrawable> replacement;
         @synchronized (mulg_lock(self)) {
             replacement = objc_getAssociatedObject(self, &kReplacementKey);
@@ -1692,6 +1734,8 @@ static void mulg_add_presented_handler(id self, SEL _cmd, MTLDrawablePresentedHa
 }
 
 static CFTimeInterval mulg_presented_time(id self, SEL _cmd) {
+    // Both keys belong to upscaled frames only.
+    if (!upscaling_used()) return ((TimeGetter)ORIGINAL(self, _cmd, mulg_presented_time))(self, _cmd);
     NSNumber *remembered = objc_getAssociatedObject(self, &kPresentedTimeKey);
     if (remembered != nil) return remembered.doubleValue;
     id<MTLDrawable> replacement = objc_getAssociatedObject(self, &kReplacementKey);

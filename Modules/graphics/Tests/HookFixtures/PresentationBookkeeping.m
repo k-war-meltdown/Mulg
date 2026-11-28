@@ -27,6 +27,8 @@
 @end
 
 int main(void) { @autoreleasepool {
+    // These checks inject MetalFX state directly, without a source layer from set_upscaling_layer.
+    atomic_store(&mulg_upscaling_used, true);
     ResidencyQueue *queue = [ResidencyQueue new];
     assert(hook(queue.class, @selector(waitForDrawable:), (IMP)mulg_queue_wait_drawable,
         NULL, @encode(void), @[@(@encode(id))]));

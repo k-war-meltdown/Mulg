@@ -139,6 +139,8 @@ static id acquire(id layer, SEL selector) {
     AuditDrawable *frame = [AuditDrawable new]; frame.layer = layer; return frame;
 }
 int main(int argc, char **argv) { @autoreleasepool {
+    // These checks inject MetalFX state directly, without a source layer from set_upscaling_layer.
+    atomic_store(&mulg_upscaling_used, true);
     assert(argc == 2);
     previous_set_drawable_size = [CAMetalLayer instanceMethodForSelector:@selector(setDrawableSize:)];
     previous_drawable_size = [CAMetalLayer instanceMethodForSelector:@selector(drawableSize)];
