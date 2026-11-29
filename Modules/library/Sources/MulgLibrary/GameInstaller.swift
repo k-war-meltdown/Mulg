@@ -125,6 +125,21 @@ public enum GameInstaller {
     /// macOS turns on Game Mode for apps in this category.
     public static let gamesCategory = "public.app-category.games"
 
+    // MARK: Unpacked files
+
+    /// An IPA keeps its files' permissions. Run on the unpacked tree before anything else touches it:
+    /// a read-only file stops quarantine removal, and a read-only folder stops conversion and signing.
+    /// Symbolic links are not followed, so nothing outside the tree changes.
+    public static func makeOwnerWritable(_ root: URL) throws {
+        try Command.run("/bin/chmod", ["-R", "u+rwX", root.path])
+    }
+
+    /// `/usr/bin/xattr` arguments that remove quarantine from an app or file. `-s` acts on a symbolic
+    /// link itself: following it fails on a dangling link and clears quarantine outside the app.
+    public static func quarantineRemovalArguments(_ item: URL) -> [String] {
+        ["-r", "-s", "-d", "com.apple.quarantine", item.path]
+    }
+
     // MARK: Steps
 
     private static let indirectInputKey = "UIApplicationSupportsIndirectInputEvents"

@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import MulgLibrary
 @preconcurrency import SwiftSoup
 
 public class IPA: @unchecked Sendable {
@@ -33,7 +34,7 @@ public class IPA: @unchecked Sendable {
     }
 
     public func removeQuarantine(_ execUrl: URL) throws {
-        try Shell.run("/usr/bin/xattr", "-r", "-d", "com.apple.quarantine", execUrl.relativePath)
+        try Shell.run("/usr/bin/xattr", arguments: GameInstaller.quarantineRemovalArguments(execUrl))
     }
 
     /// An IPA whose archive data is broken: the files are named, as they are inside the app.
@@ -69,6 +70,8 @@ public class IPA: @unchecked Sendable {
         try process.run()
         let output = String(decoding: try pipe.fileHandleForReading.readToEnd() ?? Data(), as: UTF8.self)
         process.waitUntilExit()
+        // Whatever unzip reported: a damaged IPA may still be installed, and cleanup needs this too.
+        try GameInstaller.makeOwnerWritable(workDir)
         switch process.terminationStatus {
         case 0:
             break
