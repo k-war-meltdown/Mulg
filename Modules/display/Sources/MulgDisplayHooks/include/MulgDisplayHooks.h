@@ -84,6 +84,11 @@ void mulg_display_set_window_geometry(id _Nullable screen, CGRect bounds, double
 /// Returns NO until a valid resizable viewport exists, and for other screens.
 BOOL mulg_display_window_geometry(id screen, CGRect *bounds, double *nativeScale);
 
+/// Whether a loaded image belongs to Apple's web and sign-in stack (WebKit, WebCore,
+/// JavaScriptCore, SafariServices, AuthenticationServices, WebKitLegacy). Web pages,
+/// verification puzzles and sign-in sheets read the real screen, never the game's reported one.
+BOOL mulg_display_is_web_image(const char *_Nullable path);
+
 /// Installs the hooks the configured screen mode needs, plus the frame-rate, thermal, power
 /// and HDR hooks (which pass through while unused). Call once, after the first configure.
 /// Returns the hooks installed; `attempted` receives every hook that was tried.

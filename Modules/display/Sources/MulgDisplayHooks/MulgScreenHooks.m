@@ -19,6 +19,7 @@
 #import <UIKit/UIKit.h>
 #import <MulgEngineHooks.h>
 
+#include <dlfcn.h>
 #include <math.h>
 
 static IMP previous_scene_frame;
@@ -92,10 +93,38 @@ static NSInteger mulg_orientation(id self, SEL _cmd) {
     return ((IntegerGetter)previous_orientation)(self, _cmd);
 }
 
+// MARK: - Web and sign-in callers
+
+/// Apple's web stack reads the real screen, whatever size, scale or render resolution the game is
+/// told. WebKit sizes a page, its device pixel ratio and its pointer mapping from these answers;
+/// a verification puzzle laid out for a reported screen and shown in the real window no longer
+/// lines up with the pointer once the window is resized or a forced resolution is on. Pages run
+/// by the game's own code (Unity, its SDKs) are unaffected: only the frameworks' own reads change.
+static BOOL is_web_caller(const void *caller) {
+    if (caller == NULL) return NO;
+    // Call sites, one direct-mapped cache per thread. Apple's frameworks are never unloaded.
+    enum { kSlots = 32 };
+    static __thread const void *addresses[kSlots];
+    static __thread BOOL answers[kSlots];
+    size_t slot = ((uintptr_t)caller >> 2) % kSlots;
+    if (addresses[slot] == caller) return answers[slot];
+    Dl_info info;
+    BOOL web = dladdr(caller, &info) != 0 && mulg_display_is_web_image(info.dli_fname);
+    addresses[slot] = caller;
+    answers[slot] = web;
+    return web;
+}
+
+/// Game code never lies in a web framework, so its cached answer skips the image lookup.
+static BOOL wants_real_screen(const void *caller) {
+    return !mulg_engine_is_game_caller(caller) && is_web_caller(caller);
+}
+
 // MARK: - UIScreen
 
 static CGRect mulg_screen_bounds(id self, SEL _cmd) {
     CGRect original = ((RectGetter)previous_screen_bounds)(self, _cmd);
+    if (wants_real_screen(__builtin_return_address(0))) return original;
     MulgDisplayConfig c = mulg_display_current_config();
     if (is_adaptive(c)) {
         return CGRectMake(original.origin.x, original.origin.y, c.width, c.height);
@@ -109,6 +138,7 @@ static CGRect mulg_screen_bounds(id self, SEL _cmd) {
 
 static CGRect mulg_native_bounds(id self, SEL _cmd) {
     CGRect original = ((RectGetter)previous_native_bounds)(self, _cmd);
+    if (wants_real_screen(__builtin_return_address(0))) return original;
     MulgDisplayConfig c = mulg_display_current_config();
     if (c.screenMode == MulgScreenModeOff && c.scale == 1) {
         if (!mulg_engine_is_game_caller(__builtin_return_address(0))) return original;
@@ -141,6 +171,7 @@ static CGRect mulg_native_bounds(id self, SEL _cmd) {
 }
 
 static CGFloat mulg_scale(id self, SEL _cmd) {
+    if (wants_real_screen(__builtin_return_address(0))) return ((FloatGetter)previous_scale)(self, _cmd);
     MulgDisplayConfig config = mulg_display_current_config();
     if (config.screenMode == MulgScreenModeOff && config.scale == 1
         && mulg_engine_is_game_caller(__builtin_return_address(0))) return 1;
@@ -170,6 +201,7 @@ static CGFloat mulg_scale(id self, SEL _cmd) {
 }
 
 static CGFloat mulg_native_scale(id self, SEL _cmd) {
+    if (wants_real_screen(__builtin_return_address(0))) return ((FloatGetter)previous_native_scale)(self, _cmd);
     MulgDisplayConfig config = mulg_display_current_config();
     if (config.screenMode == MulgScreenModeOff && config.scale == 1
         && mulg_engine_is_game_caller(__builtin_return_address(0))) return 1;

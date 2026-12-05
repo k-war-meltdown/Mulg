@@ -10,6 +10,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <math.h>
+#include <string.h>
 
 static MulgDisplayConfig mulg_display_config = {
     .screenMode = MulgScreenModeOff,
@@ -55,6 +56,18 @@ BOOL mulg_display_window_geometry(id screen, CGRect *bounds, double *nativeScale
     }
     os_unfair_lock_unlock(&mulg_display_config_lock);
     return valid;
+}
+
+BOOL mulg_display_is_web_image(const char *path) {
+    if (path == NULL) return NO;
+    static const char *const frameworks[] = {
+        "/WebKit.framework/", "/WebCore.framework/", "/JavaScriptCore.framework/",
+        "/WebKitLegacy.framework/", "/SafariServices.framework/", "/AuthenticationServices.framework/",
+    };
+    for (size_t i = 0; i < sizeof(frameworks) / sizeof(frameworks[0]); i++) {
+        if (strstr(path, frameworks[i]) != NULL) return YES;
+    }
+    return NO;
 }
 
 void mulg_display_configure(MulgDisplayConfig config) {

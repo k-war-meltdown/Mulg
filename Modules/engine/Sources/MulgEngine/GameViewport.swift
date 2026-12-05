@@ -87,6 +87,10 @@ public final class GameViewport {
             while let current = ancestor {
                 guard !current.isHidden && current.opacity > 0 else { return nil }
                 if owner == nil { owner = current.delegate as? UIView }
+                // A web page's own Metal layers (WebGL, video, a puzzle canvas) are never the game:
+                // a forced render size or the touch mapping must not move onto them.
+                if let webView = Self.webViewClass, let view = current.delegate as? UIView,
+                   view.isKind(of: webView) { return nil }
                 ancestor = current.superlayer
             }
             guard let owner, let window = owner.window, !window.isHidden,
@@ -127,6 +131,7 @@ public final class GameViewport {
         (0...1).contains(mulg_engine_effective_lifecycle_state(scene, NSSelectorFromString("activationState")))
     }
 
+    private static let webViewClass: AnyClass? = NSClassFromString("WKWebView")
     public static let changed = Notification.Name("MulgGameViewportChanged")
     public static let geometryChanged = Notification.Name("MulgGameViewportGeometryChanged")
     public func laidOut(_ laidOut: UIView) {

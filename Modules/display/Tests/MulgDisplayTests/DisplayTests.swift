@@ -537,3 +537,27 @@ struct StrippedUnityFrameRateTests {
     }
 }
 #endif
+
+@Suite("Web callers see the real screen")
+struct WebCallerScopeTests {
+    @Test func appleWebAndSignInFrameworksAreRecognized() {
+        for path in ["/System/Library/Frameworks/WebKit.framework/WebKit",
+                     "/System/iOSSupport/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
+                     "/System/Library/PrivateFrameworks/WebCore.framework/WebCore",
+                     "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+                     "/System/Library/Frameworks/SafariServices.framework/SafariServices",
+                     "/System/Library/Frameworks/AuthenticationServices.framework/AuthenticationServices"] {
+            #expect(mulg_display_is_web_image(path), "\(path)")
+        }
+    }
+
+    @Test func gameAndUIKitImagesAreNot() {
+        for path in ["/System/Library/Frameworks/UIKit.framework/UIKit",
+                     "/System/iOSSupport/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore",
+                     "/Applications/Game.app/Wrapper/Game.app/Frameworks/UnityFramework.framework/UnityFramework",
+                     "/Applications/Game.app/Wrapper/Game.app/Frameworks/MyWebKitHelper.framework/MyWebKitHelper"] {
+            #expect(!mulg_display_is_web_image(path), "\(path)")
+        }
+        #expect(!mulg_display_is_web_image(nil))
+    }
+}

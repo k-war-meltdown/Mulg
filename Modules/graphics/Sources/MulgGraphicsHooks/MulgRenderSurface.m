@@ -119,9 +119,24 @@ static IMP previous_set_content_scale;
 static _Atomic(int) full_resolution_guard = 1;
 static _Atomic(int) raised_count;
 
+/// Web content (WebGL and video layers in a page, a verification puzzle's canvas) keeps the scale
+/// WebKit chose: WebKit maps the pointer and lays the page out at that scale, so raising it alone
+/// draws the page at one size and hit-tests it at another.
+static BOOL is_web_content_view(UIView *view) {
+    static Class webView;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ webView = objc_lookUpClass("WKWebView"); });
+    if (webView == Nil) return NO;
+    for (UIView *current = view; current != nil; current = current.superview) {
+        if ([current isKindOfClass:webView]) return YES;
+    }
+    return NO;
+}
+
 static void mulg_view_set_content_scale(UIView *self, SEL _cmd, CGFloat scale) {
     CGFloat wanted = scale;
-    if (!updating && isfinite(scale) && scale > 0 && [self.layer isKindOfClass:CAMetalLayer.class]) {
+    if (!updating && isfinite(scale) && scale > 0 && [self.layer isKindOfClass:CAMetalLayer.class]
+        && !is_web_content_view(self)) {
         if (self == renderView && lastScale > 0) {
             // Keep the latest external request for when fixed resolution is released.
             // Ignore echoes of our own scale and our updating/restoration calls.
