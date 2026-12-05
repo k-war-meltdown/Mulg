@@ -956,6 +956,14 @@ public final class AppKitBridge: NSObject, MacBridge {
         gameWindow?.mouseLocationOutsideOfEventStream ?? .zero
     }
 
+    public func recaptureCursor() {
+        guard cursorHidden, let window = cursorLockWindow, window === gameWindow else { return }
+        // Release and take the capture again: a capture macOS or UIKit silently dropped is restored even
+        // when the cursor has not moved yet. The cursor stays hidden throughout.
+        CGAssociateMouseAndMouseCursorPosition(1)
+        lockCursor(in: window)
+    }
+
     public func hideCursor() {
         cursorCaptureRequested = true
         updateCursorCapture()

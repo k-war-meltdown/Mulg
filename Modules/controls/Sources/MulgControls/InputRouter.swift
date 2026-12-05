@@ -18,10 +18,13 @@ public protocol InputEnvironment: AnyObject {
     func setCursorReleasedByPlayer(_ released: Bool)
     var isFullscreen: Bool { get }
     func setMenuBarVisible(_ visible: Bool)
+    /// Capture the hidden camera cursor again from scratch (`MacBridge.recaptureCursor`).
+    func recaptureCursor()
 }
 
 public extension InputEnvironment {
     func setCursorReleasedByPlayer(_ released: Bool) {}
+    func recaptureCursor() {}
 }
 
 /// Routes every input from the Mac to the game (PLAN.md §6.1, §14).
@@ -79,6 +82,15 @@ public final class InputRouter {
     private var pendingMouseArrival: UInt64?
     private var lastMouseConsumed = true
     private var mouseFlushScheduled = false
+    /// A key or click landed in camera mode; see `resetCameraAfterInput`.
+    private var cameraResetPending = false
+    private var lastCameraReset: UInt64 = 0
+    public private(set) var cameraResets = 0
+    private var cameraResetRequested: UInt64 = 0
+    private static let cameraResetSpacing: UInt64 = 200_000_000
+    /// A held button or skill touch delays the reset at most this long. A touch Mulg still counts as held
+    /// after its key was let go (a lost release) used to block recovery for good; Alt's reset never waited.
+    private static let cameraResetHeldLimit: UInt64 = 400_000_000
     private var focused = true
     private var stopped = false
     private var started = false
@@ -408,7 +420,7 @@ public final class InputRouter {
             return mappedKeys.contains(code)
         }
         if pressed { gameplayKeyPresses += 1 }
-        if mode == .camera { dispatcher.cameraInputHappened() }
+        if mode == .camera { noteCameraInput() }
         let consumed = mappedKey(code: code, pressed: pressed, ctrlModified: modifiers.contains(.control))
         if pressed, consumed { mappedKeys.insert(code) }
         if !pressed { mappedKeys.remove(code) }
@@ -537,7 +549,7 @@ public final class InputRouter {
             if let controller = virtualController, settings.playMode != .touch { controller.setWalking(walking) }
         }
         guard mode == .camera || mode == .cursor else { return false }
-        if mode == .camera { dispatcher.cameraInputHappened() }
+        if mode == .camera { noteCameraInput() }
         // Other modifiers are ordinary keys in keymaps ("Lshft", "LCtrl").
         if code == 0x3B || code == 0x3E, !pressed, !ModifierSet(appKitFlags: flags).contains(.control) {
             // Control released: release every key that was pressed with it. A copy, because a key
@@ -672,6 +684,7 @@ public final class InputRouter {
                 controller.mouseMoved(dx: Double(dx), dy: Double(dy))
                 return true
             }
+            resetCameraAfterInput()
             return dispatcher.dispatchMouseView(x: dx * sensitivity, y: -dy * sensitivity)
         case .cursor:
             if dispatcher.motionPriority(for: KeymapNames.mouseMove) == .draggable {
@@ -686,6 +699,33 @@ public final class InputRouter {
         case .off, .textInput, .editor:
             return false
         }
+    }
+
+    private func noteCameraInput() {
+        dispatcher.cameraInputHappened()
+        if !cameraResetPending { cameraResetRequested = mach_absolute_time() }
+        cameraResetPending = true
+    }
+
+    /// 2026-12-05 user report, still there after two narrower fixes: in every 3D game, a click or key could
+    /// leave mouse look dead until Alt was tapped twice. Alt's round trip resets everything the camera owns:
+    /// the mouse-look touch, gestures, waiting movement and the cursor capture. Mulg now does the same reset
+    /// by itself, without showing the cursor or touching held keys and buttons: on the first mouse movement
+    /// after any key or click in camera mode, once no button or skill touch is held (or 0.4 s after the
+    /// input at the latest, as Alt never waited for them), at most five times a second. Held movement keys
+    /// keep walking and held buttons stay pressed; only the camera's own state starts fresh.
+    private func resetCameraAfterInput() {
+        guard cameraResetPending else { return }
+        let now = mach_absolute_time()
+        guard Self.nanoseconds(from: lastCameraReset, to: now) >= Self.cameraResetSpacing else { return }
+        if dispatcher.hasActiveGameplayTouches,
+           Self.nanoseconds(from: cameraResetRequested, to: now) < Self.cameraResetHeldLimit { return }
+        cameraResetPending = false
+        lastCameraReset = now
+        cameraResets += 1
+        dispatcher.resetMouseView()
+        gestures?.cancel()
+        environment.recaptureCursor()
     }
 
     public func mouseButton(_ button: Int, pressed: Bool) -> Bool {
@@ -724,7 +764,7 @@ public final class InputRouter {
         let arrival = mach_absolute_time()
         mulg_touch_set_input_timestamp(measureLatency ? arrival : 0)
         defer { mulg_touch_set_input_timestamp(0) }
-        if mode == .camera { dispatcher.cameraInputHappened() }
+        if mode == .camera { noteCameraInput() }
         if !pressed && cameraMouseButtons.remove(button) != nil {
             let name = KeymapKeyNames.name(forMouseButton: button)
             let consumed: Bool
