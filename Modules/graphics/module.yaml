@@ -20,6 +20,7 @@ owns:
   - CAMetalLayer.nextDrawable
   - 'Unity Screen.SetResolution internal call (il2cpp_add_internal_call; graphics.forceRenderResolution, off by default)'
   - 'DisplayConnection.requestRenderingResolution: (Unity player trampoline; every Unity game, also with stripped or obfuscated IL2CPP names; graphics.forceRenderResolution raises the requested rendering size to the window pixel size)'
+  - 'DisplayConnection.recreateSurface: (Unity player trampoline, arm64; players whose render size bypasses the request above, such as stripped HoYoverse players: graphics.forceRenderResolution replaces only renderW/renderH in RenderingSurfaceParams)'
   - 'UIView.setContentScaleFactor: (full resolution: Metal-backed views never below the native screen scale; selected resolution scale on the render view)'
   - 'CAMetalLayer.setDrawableSize:, drawableSize (MetalFX render size, native resize preserved)'
   - 'MTLCommandBuffer.presentDrawable:, presentDrawable:atTime:, presentDrawable:afterMinimumDuration:'
