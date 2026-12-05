@@ -99,6 +99,16 @@ void mulg_graphics_update_render_surface(CAMetalLayer *layer, int pixelHeight) {
     }
 }
 
+void mulg_graphics_request_unity_surface_rebuild(void) {
+    NSCAssert(NSThread.isMainThread, @"Render view updates require the main thread");
+    if (updating) return;
+    UIView *view = renderView;
+    if (!view || !view.window || view.window.hidden || !unity_resize_available(view)) return;
+    // The same entry point a resize uses: Unity marks its surface for recreation and rebuilds it,
+    // with its own parameters, on its next frame.
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(onUpdateSurfaceSize:), view.bounds.size);
+}
+
 // MARK: - Full resolution (graphics.fullResolution)
 
 // Engines may pick a lower view scale than the screen's from their own device tables (Unreal's
@@ -162,5 +172,6 @@ BOOL mulg_graphics_install_full_resolution_hook(void) { return NO; }
 void mulg_graphics_set_full_resolution(BOOL enabled) {}
 int mulg_graphics_full_resolution_raises(void) { return 0; }
 void mulg_graphics_update_render_surface(CAMetalLayer *layer, int pixelHeight) {}
+void mulg_graphics_request_unity_surface_rebuild(void) {}
 NSDictionary *mulg_graphics_render_surface_report(CAMetalLayer *layer) { return @{}; }
 #endif
