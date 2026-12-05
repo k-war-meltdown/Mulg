@@ -989,7 +989,12 @@ public final class CameraAction: MulgAction {
     private let metrics: () -> ScreenMetrics
     private weak var dispatcher: ActionDispatcher?
     private static let gameplayRecoveryPause: Duration = .milliseconds(90)
+    /// A sweep that never pauses still gets its renewal this long after the input that asked for it.
+    static let gameplayRecoveryDeadline: Duration = .milliseconds(250)
+    /// Movement after a rest this long always starts a fresh view finger, even with no input before it.
+    static let restRenewalPause: Duration = .milliseconds(250)
     private var renewAfterGameplay = false
+    private var renewRequestedAt: ContinuousClock.Instant?
     private var lastMovement: ContinuousClock.Instant?
     private var gestureRenewals = 0
 
@@ -1032,22 +1037,40 @@ public final class CameraAction: MulgAction {
     }
     func moved(dx: CGFloat, dy: CGFloat, at now: ContinuousClock.Instant = .now) {
         guard !suspended, dx != 0 || dy != 0 else { return }
-        let paused = lastMovement.map { $0.duration(to: now) >= Self.gameplayRecoveryPause } ?? false
+        let rest = lastMovement.map { $0.duration(to: now) }
         lastMovement = now
-        // A game may discard the camera gesture during a skill. Reacquire on the first
-        // movement after a pause, with no skill touch down. Restarting on each attack
-        // release interrupts a continuous sweep and repeatedly resets its touch origin.
-        if renewAfterGameplay && paused && dispatcher?.hasActiveGameplayTouches != true {
-            move.liftOff(cancelled: true)
-            renewAfterGameplay = false
-            gestureRenewals += 1
+        // A game may discard the camera gesture during a skill, or when any other input lands (2026-12-05
+        // user report: a click or key left the 3D view dead until Alt was tapped twice, in every game; Alt's
+        // round trip only worked because it starts a new view finger). The view finger now heals itself the
+        // same way, with no skill touch down:
+        // - after any key or click, on the first movement after a short pause, or at the latest
+        //   `gameplayRecoveryDeadline` after that input even while the sweep never pauses;
+        // - after any rest of `restRenewalPause`, even with no input before it, so a finger the game dropped
+        //   for a reason Mulg cannot see never outlives a pause of the mouse.
+        // Restarting on every attack release would interrupt a continuous sweep many times a second, so a
+        // burst of inputs costs at most one restart per deadline.
+        if move.isTouching, dispatcher?.hasActiveGameplayTouches != true {
+            let paused = rest.map { $0 >= Self.gameplayRecoveryPause } ?? false
+            let overdue = renewRequestedAt.map { $0.duration(to: now) >= Self.gameplayRecoveryDeadline } ?? false
+            let rested = rest.map { $0 >= Self.restRenewalPause } ?? false
+            if (renewAfterGameplay && (paused || overdue)) || rested {
+                move.liftOff(cancelled: true)
+                renewAfterGameplay = false
+                renewRequestedAt = nil
+                gestureRenewals += 1
+            }
         }
         let center = self.center
         move.move(from: { center }, dx: dx * geometry.inputScale * geometry.metrics.horizontalUnitScale,
                   dy: dy * geometry.inputScale)
     }
 
-    func gameplayInteractionFinished() { renewAfterGameplay = move.isTouching }
+    func gameplayInteractionFinished(at now: ContinuousClock.Instant = .now) {
+        guard move.isTouching else { renewAfterGameplay = false; renewRequestedAt = nil; return }
+        // The first request of a burst sets the deadline; later ones must not keep pushing it back.
+        if !renewAfterGameplay { renewRequestedAt = now }
+        renewAfterGameplay = true
+    }
 
     /// The view finger while it has only just started (read by key presses; changes nothing here).
     var newViewFinger: Int? { move.newFinger }
@@ -1058,11 +1081,13 @@ public final class CameraAction: MulgAction {
         // The pinch's two fingers must not land beside a resting view finger (a third touch).
         if move.isTouching { move.liftOff() }
         renewAfterGameplay = false
+        renewRequestedAt = nil
         pinch.scroll(dy * geometry.inputScale)
     }
 
     public func invalidate() {
         renewAfterGameplay = false
+        renewRequestedAt = nil
         lastMovement = nil
         move.liftOff(cancelled: true)
         pinch.cancel()

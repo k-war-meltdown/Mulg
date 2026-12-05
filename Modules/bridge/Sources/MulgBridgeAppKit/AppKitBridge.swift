@@ -94,6 +94,9 @@ public final class AppKitBridge: NSObject, MacBridge {
     private weak var cursorLockWindow: NSWindow?
     private var cursorLockPoint: CGPoint?
     private var nextCursorRepair: UInt64 = 0
+    /// Keeps the hidden camera cursor captured; see `holdCameraCapture`.
+    private var captureWatchdog: Timer?
+    private var captureWatchdogTicks = 0
     /// Window chrome owns a complete native drag, even if Option is released mid-drag.
     private var nativeWindowButtons: Set<Int> = []
     var isWindowInteractionActive: Bool { !nativeWindowButtons.isEmpty }
@@ -991,14 +994,65 @@ public final class AppKitBridge: NSObject, MacBridge {
                 cursorHidden = true
             }
             if cursorLockWindow !== window { lockCursor(in: window) }
+            updateCaptureWatchdog()
             return
         }
         guard cursorHidden else { return }
         cursorHidden = false
         cursorLockWindow = nil
         cursorLockPoint = nil
+        updateCaptureWatchdog()
         CGAssociateMouseAndMouseCursorPosition(1)
         NSCursor.unhide()
+    }
+
+    /// 2026-12-05 user report: in 3D camera mode a click or key could stop mouse look until Alt was tapped
+    /// twice, in every game. macOS or UIKit (a game re-evaluating its own pointer lock on a click) can
+    /// reconnect the cursor to the mouse without telling Mulg. The hidden cursor then moved freely, left the
+    /// game window, and its movement went to whatever was under it, so Mulg saw no events at all and nothing
+    /// re-captured it; only Alt's hide/show round trip did. While the camera holds the mouse, this checks it
+    /// every frame: a cursor away from its anchor is captured and centred again at once, and the capture is
+    /// re-asserted a few times a second even when nothing seems wrong.
+    private func updateCaptureWatchdog() {
+        guard cursorHidden else {
+            captureWatchdog?.invalidate()
+            captureWatchdog = nil
+            return
+        }
+        guard captureWatchdog == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.holdCameraCapture() }
+        }
+        timer.tolerance = 0.004
+        // Common modes: also while a menu or a native control tracks the mouse.
+        RunLoop.main.add(timer, forMode: .common)
+        captureWatchdog = timer
+    }
+
+    private func holdCameraCapture() {
+        guard cursorHidden, cursorCaptureRequested, nativeWindowButtons.isEmpty, NSApplication.shared.isActive,
+              let window = gameWindow, window.isKeyWindow, !window.inLiveResize, cursorLockWindow === window
+        else { return }
+        captureWatchdogTicks &+= 1
+        if let anchor = cursorLockPoint, Self.nearCursorAnchor(NSEvent.mouseLocation, anchor) {
+            if captureWatchdogTicks % 10 == 0 { CGAssociateMouseAndMouseCursorPosition(0) }
+            return
+        }
+        // Moved, or the last capture was refused: capture and centre again (retries stay rate-limited).
+        guard DispatchTime.now().uptimeNanoseconds >= nextCursorRepair else { return }
+        lockCursor(in: window)
+    }
+
+    /// A click in camera mode is when a game tends to change its own pointer lock. Re-assert the capture
+    /// right after UIKit has handled it, instead of waiting for the next watchdog check.
+    private func reassertCameraCaptureSoon() {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.cursorHidden, self.cursorLockPoint != nil else { return }
+                CGAssociateMouseAndMouseCursorPosition(0)
+                self.holdCameraCapture()
+            }
+        }
     }
 
     private func lockCursor(in window: NSWindow) {
@@ -1366,6 +1420,7 @@ public final class AppKitBridge: NSObject, MacBridge {
             // turning. Its drag also stayed native, so the camera got no movement while the button was held.
             // Now its press, drag and release stay with Mulg and the mouse keeps turning the view.
             if consumed || captured { self.consumedButtons.insert(event.buttonNumber) }
+            if captured { self.reassertCameraCaptureSoon() }
             return consumed || captured ? nil : event
         }
         // A release goes to the game only when its press did, so a click in the title bar or
@@ -1379,6 +1434,7 @@ public final class AppKitBridge: NSObject, MacBridge {
             guard self.pressedButtons.remove(event.buttonNumber) != nil else { return event }
             let owned = self.consumedButtons.remove(event.buttonNumber) != nil
             _ = handler(event.buttonNumber, false)
+            if self.cursorHidden { self.reassertCameraCaptureSoon() }
             return owned ? nil : event
         }
     }

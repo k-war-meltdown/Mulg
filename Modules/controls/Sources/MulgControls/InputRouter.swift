@@ -408,6 +408,7 @@ public final class InputRouter {
             return mappedKeys.contains(code)
         }
         if pressed { gameplayKeyPresses += 1 }
+        if mode == .camera { dispatcher.cameraInputHappened() }
         let consumed = mappedKey(code: code, pressed: pressed, ctrlModified: modifiers.contains(.control))
         if pressed, consumed { mappedKeys.insert(code) }
         if !pressed { mappedKeys.remove(code) }
@@ -536,6 +537,7 @@ public final class InputRouter {
             if let controller = virtualController, settings.playMode != .touch { controller.setWalking(walking) }
         }
         guard mode == .camera || mode == .cursor else { return false }
+        if mode == .camera { dispatcher.cameraInputHappened() }
         // Other modifiers are ordinary keys in keymaps ("Lshft", "LCtrl").
         if code == 0x3B || code == 0x3E, !pressed, !ModifierSet(appKitFlags: flags).contains(.control) {
             // Control released: release every key that was pressed with it. A copy, because a key
@@ -722,6 +724,7 @@ public final class InputRouter {
         let arrival = mach_absolute_time()
         mulg_touch_set_input_timestamp(measureLatency ? arrival : 0)
         defer { mulg_touch_set_input_timestamp(0) }
+        if mode == .camera { dispatcher.cameraInputHappened() }
         if !pressed && cameraMouseButtons.remove(button) != nil {
             let name = KeymapKeyNames.name(forMouseButton: button)
             let consumed: Bool
