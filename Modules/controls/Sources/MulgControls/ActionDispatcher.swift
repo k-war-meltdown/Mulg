@@ -138,6 +138,15 @@ public final class ActionDispatcher {
 
     func ownsMouseView(_ registration: UInt64) -> Bool { mouseView?.id == registration }
 
+    /// Lifts the mouse-look contact (a Camera area, or a mouse-driven stick) so the next movement starts a
+    /// fresh one, as the cursor key's round trip does. Key-driven sticks and buttons are left alone.
+    func resetMouseView() {
+        for action in layerActions[mouseViewLayer ?? 0] ?? [] {
+            guard let registration = action.mouseViewRegistration, ownsMouseView(registration) else { continue }
+            action.invalidate()
+        }
+    }
+
     /// Any key, click or layer change while the camera holds the mouse, mapped or not: the mouse-look
     /// finger is renewed soon after (`CameraAction.moved`), so no input can leave the view dead.
     public func cameraInputHappened() {

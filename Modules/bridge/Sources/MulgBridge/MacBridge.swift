@@ -76,6 +76,9 @@ public protocol MacBridge: NSObjectProtocol {
     /// window is not minimised and really visible (not covered, on another Space, or in another app's full
     /// screen). Mulg's own windows in the game (editor, notices) keep it in use. For engine.muteWhenUnfocused.
     @objc optional func observeGameInUse(_ handler: @escaping (Bool) -> Void)
+    /// While the mouse is hidden for 3D camera control: capture it and centre it again from scratch,
+    /// as the cursor key's hide/show round trip does, without showing it. No effect otherwise.
+    @objc optional func recaptureCursor()
     /// Called when the user closes the game window, just before it closes, so the game can
     /// be sent through a normal iOS shutdown (upstream quitWhenClose).
     func observeWindowClosing(_ handler: @escaping () -> Void)

@@ -44,6 +44,8 @@ final class BridgeInputEnvironment: InputEnvironment {
         if hidden { bridge.hideCursor() } else { bridge.unhideCursor() }
     }
 
+    func recaptureCursor() { bridge.recaptureCursor?() }
+
     func setCursorReleasedByPlayer(_ released: Bool) {
         bridge.setCursorReleasedByPlayer?(released)
     }
