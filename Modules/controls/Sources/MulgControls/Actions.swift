@@ -993,6 +993,7 @@ public final class CameraAction: MulgAction {
     static let gameplayRecoveryDeadline: Duration = .milliseconds(250)
     /// Movement after a rest this long always starts a fresh view finger, even with no input before it.
     static let restRenewalPause: Duration = .milliseconds(250)
+    static let heldRenewalLimit: Duration = .milliseconds(400)
     private var renewAfterGameplay = false
     private var renewRequestedAt: ContinuousClock.Instant?
     private var lastMovement: ContinuousClock.Instant?
@@ -1049,7 +1050,10 @@ public final class CameraAction: MulgAction {
         //   for a reason Mulg cannot see never outlives a pause of the mouse.
         // Restarting on every attack release would interrupt a continuous sweep many times a second, so a
         // burst of inputs costs at most one restart per deadline.
-        if move.isTouching, dispatcher?.hasActiveGameplayTouches != true {
+        // A touch counted as held for longer than `heldRenewalLimit` after the request no longer blocks it:
+        // a button touch whose release was lost kept the view dead for good.
+        let overHeld = renewRequestedAt.map { $0.duration(to: now) >= Self.heldRenewalLimit } ?? false
+        if move.isTouching, dispatcher?.hasActiveGameplayTouches != true || (renewAfterGameplay && overHeld) {
             let paused = rest.map { $0 >= Self.gameplayRecoveryPause } ?? false
             let overdue = renewRequestedAt.map { $0.duration(to: now) >= Self.gameplayRecoveryDeadline } ?? false
             let rested = rest.map { $0 >= Self.restRenewalPause } ?? false
