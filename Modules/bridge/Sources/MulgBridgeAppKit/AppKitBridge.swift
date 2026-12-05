@@ -1002,6 +1002,10 @@ public final class AppKitBridge: NSObject, MacBridge {
     }
 
     private func lockCursor(in window: NSWindow) {
+        // Each warp otherwise freezes local mouse input for a quarter of a second. The lock re-centres the
+        // cursor whenever an event shows it moved (a click can do that), so mouse look stalled after inputs.
+        // Pointer confinement already set this; mouse look needs it with confinement off too.
+        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0
         cursorLockWindow = window
         let associated = CGAssociateMouseAndMouseCursorPosition(0)
         let point = centerCursor(in: window)
@@ -1333,7 +1337,8 @@ public final class AppKitBridge: NSObject, MacBridge {
         let ups: NSEvent.EventTypeMask = [.leftMouseUp, .rightMouseUp, .otherMouseUp]
         monitor(downs) { [weak self] event in
             guard let self else { return event }
-            if !self.ownsCapturedPointer(event) {
+            let captured = self.ownsCapturedPointer(event)
+            if !captured {
                 guard event.window === self.gameWindow else { return event }
                 if self.isInTrafficLightArea(event) {
                     self.beginWindowInteraction(button: event.buttonNumber)
@@ -1354,8 +1359,14 @@ public final class AppKitBridge: NSObject, MacBridge {
             }
             self.pressedButtons.insert(event.buttonNumber)
             let consumed = handler(event.buttonNumber, true)
-            if consumed { self.consumedButtons.insert(event.buttonNumber) }
-            return consumed ? nil : event
+            // While the mouse is hidden for 3D camera control, every click belongs to Mulg, mapped or not
+            // (2026-12-05 user report: mouse buttons stopped the 3D view for about a second, in every game).
+            // An unmapped click used to reach the game as a touch at the hidden cursor, which sits at the
+            // window's centre, on the camera area: the game saw a second finger there and the view stopped
+            // turning. Its drag also stayed native, so the camera got no movement while the button was held.
+            // Now its press, drag and release stay with Mulg and the mouse keeps turning the view.
+            if consumed || captured { self.consumedButtons.insert(event.buttonNumber) }
+            return consumed || captured ? nil : event
         }
         // A release goes to the game only when its press did, so a click in the title bar or
         // another window keeps its release.
