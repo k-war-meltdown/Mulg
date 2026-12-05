@@ -22,6 +22,8 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #include <os/lock.h>
 #include <os/log.h>
 
@@ -185,6 +187,7 @@ static CGSize display_request, display_applied;
 static bool display_default_adopted;
 static NSString *display_snapshot_source = @"none";
 static _Atomic(int) display_overrides;
+static BOOL install_unity_surface_hook(Class connection);
 
 static CGSize display_size(CGSize requested) {
     MulgForcedSize target = mulg_graphics_forced_target();
@@ -218,10 +221,12 @@ static void mulg_request_rendering(id self, SEL _cmd, CGSize size) {
 }
 
 BOOL mulg_graphics_install_unity_display_hook(void) {
-    if (atomic_load(&display_hooked)) return YES;
     // Metadata lookup only: the class belongs to the game's Unity player, absent in other games.
     __unsafe_unretained Class connection = objc_lookUpClass("DisplayConnection");
     if (!connection) return NO;
+    // Independent of the request hook: either one alone still forces the size.
+    install_unity_surface_hook(connection);
+    if (atomic_load(&display_hooked)) return YES;
     IMP previous = NULL;
     if (mulg_swizzle_checked_owned("graphics", connection, @selector(requestRenderingResolution:),
             (IMP)mulg_request_rendering, &previous, @encode(void), @[@(@encode(CGSize))]) != MulgSwizzleResultReplaced)
@@ -317,6 +322,133 @@ BOOL mulg_graphics_unity_display_apply(void) {
     return YES;
 }
 
+// MARK: - Unity main surface parameters
+
+// Players whose Screen.SetResolution never reaches -[DisplayConnection requestRenderingResolution:]
+// (HoYoverse's stripped players such as Petit Planet keep their own rendering-size state in the
+// engine) still build the main surface through -[DisplayConnection recreateSurface:]. Its
+// RenderingSurfaceParams carry the engine's render size as the 2nd and 3rd int (renderW, renderH)
+// in every Unity version since 5.x; 0 means the drawable's own size. Replacing those two values
+// makes Unity allocate its own attachments at the target and keeps every other parameter.
+// arm64 passes a struct larger than 16 bytes as a pointer to the caller's private copy, so the
+// hook receives and edits that copy in place, then hands the same pointer on.
+
+#if defined(__arm64__)
+static void (*previous_recreate_surface)(id, SEL, int32_t *);
+static _Atomic(bool) surface_hooked;
+static _Atomic(int) surface_overrides;
+/// Under unity_lock. Unity's own last render size and what Mulg replaced it with (0 when unchanged).
+static bool surface_seen;
+static int32_t surface_raw_width, surface_raw_height;
+static MulgForcedSize surface_applied;
+
+static BOOL surface_params_type(const char *type) {
+    static const char prefix[] = "{RenderingSurfaceParams=";
+    if (!type || strncmp(type, prefix, sizeof prefix - 1) != 0) return NO;
+    const char *fields = type + sizeof prefix - 1;
+    // msaaSampleCount, renderW, renderH: all int.
+    if (fields[0] != 'i' || fields[1] != 'i' || fields[2] != 'i') return NO;
+    NSUInteger size = 0, alignment = 0;
+    @try { NSGetSizeAndAlignment(type, &size, &alignment); } @catch (NSException *exception) { return NO; }
+    return size > 16 && size <= 256 && alignment <= 8;
+}
+
+static void mulg_recreate_surface(id self, SEL _cmd, int32_t *params) {
+    if (params) {
+        int32_t width = params[1], height = params[2];
+        MulgForcedSize target = mulg_graphics_forced_target();
+        bool replace = atomic_load(&forced_enabled) && target.width >= 32 && target.height >= 32
+            && target.width <= 16384 && target.height <= 16384;
+        os_unfair_lock_lock(&unity_lock);
+        // Only the main display: AirPlay/secondary connections keep their own sizes.
+        id main = unity_display;
+        if (main && main != self) replace = false;
+        if (!main || main == self) {
+            surface_seen = true;
+            surface_raw_width = width; surface_raw_height = height;
+            surface_applied = replace && (width != target.width || height != target.height)
+                ? target : (MulgForcedSize){ 0, 0 };
+        }
+        bool changed = replace && (width != target.width || height != target.height);
+        os_unfair_lock_unlock(&unity_lock);
+        if (changed) {
+            params[1] = target.width;
+            params[2] = target.height;
+            if (atomic_fetch_add(&surface_overrides, 1) == 0) {
+                os_log(os_log_create("io.mulg", "graphics"),
+                       "Unity surface asked for %dx%d, rendering %dx%d (forced resolution)",
+                       width, height, target.width, target.height);
+            }
+        }
+    }
+    previous_recreate_surface(self, _cmd, params);
+}
+
+static BOOL install_unity_surface_hook(Class connection) {
+    if (atomic_load(&surface_hooked)) return YES;
+    SEL selector = NSSelectorFromString(@"recreateSurface:");
+    Method method = class_getInstanceMethod(connection, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return NO;
+    char *argument = method_copyArgumentType(method, 2);
+    BOOL valid = surface_params_type(argument);
+    NSString *encoding = argument ? @(argument) : nil;
+    free(argument);
+    if (!valid || !encoding) return NO;
+    // Expected type is the method's own (verified above), so the checked swizzle compares like for like.
+    NSMethodSignature *signature = nil;
+    @try { signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)]; }
+    @catch (NSException *exception) { return NO; }
+    if (!signature || strcmp(signature.methodReturnType, @encode(void)) != 0) return NO;
+    NSString *expected = @([signature getArgumentTypeAtIndex:2]);
+    IMP previous = NULL;
+    if (mulg_swizzle_checked_owned("graphics", connection, selector, (IMP)mulg_recreate_surface, &previous,
+            @encode(void), @[expected]) != MulgSwizzleResultReplaced || !previous)
+        return NO;
+    previous_recreate_surface = (void (*)(id, SEL, int32_t *))previous;
+    atomic_store(&surface_hooked, true);
+    return YES;
+}
+
+BOOL mulg_graphics_unity_surface_apply(void) {
+    if (!atomic_load(&surface_hooked)) return NO;
+    adopt_main_display();
+    MulgForcedSize target = mulg_graphics_forced_target();
+    bool enabled = atomic_load(&forced_enabled) && target.width >= 32 && target.height >= 32;
+    os_unfair_lock_lock(&unity_lock);
+    bool seen = surface_seen;
+    MulgForcedSize current = surface_applied.width > 0 ? surface_applied
+        : (MulgForcedSize){ surface_raw_width, surface_raw_height };
+    bool owned = surface_applied.width > 0;
+    os_unfair_lock_unlock(&unity_lock);
+    if (!seen) return NO;
+    // On: Unity's surface is not at the target yet. Off: Mulg's size is still in place.
+    bool needed = enabled ? (current.width != target.width || current.height != target.height) : owned;
+    if (!needed) return NO;
+    // Unity rebuilds the surface on its next frame and passes its parameters through the hook.
+    mulg_graphics_request_unity_surface_rebuild();
+    return YES;
+}
+
+static bool surface_report(int *overrides, NSString **request) {
+    os_unfair_lock_lock(&unity_lock);
+    *request = surface_seen ? [NSString stringWithFormat:@"%dx%d", surface_raw_width, surface_raw_height] : @"";
+    os_unfair_lock_unlock(&unity_lock);
+    *overrides = atomic_load(&surface_overrides);
+    return atomic_load(&surface_hooked);
+}
+
+static void surface_reset(void) {
+    surface_seen = false;
+    surface_raw_width = surface_raw_height = 0;
+    surface_applied = (MulgForcedSize){ 0, 0 };
+}
+#else
+static BOOL install_unity_surface_hook(Class connection) { return NO; }
+BOOL mulg_graphics_unity_surface_apply(void) { return NO; }
+static bool surface_report(int *overrides, NSString **request) { *overrides = 0; *request = @""; return false; }
+static void surface_reset(void) {}
+#endif
+
 /// A Unity game, also one that strips IL2CPP's exports: its class names stay. Unity keeps its own render
 /// size and draws only that much of a larger drawable, so the drawable-size path must never touch it.
 BOOL mulg_graphics_is_unity_engine(void) {
@@ -348,6 +480,9 @@ BOOL mulg_graphics_forced_resolution_enabled(void) {
 }
 
 NSDictionary *mulg_graphics_forced_resolution_report(void) {
+    int surfaceOverrides = 0;
+    NSString *surfaceRequest = @"";
+    bool surfaceHooked = surface_report(&surfaceOverrides, &surfaceRequest);
     os_unfair_lock_lock(&unity_lock);
     NSDictionary *report = @{
         @"forcedResolution": @(atomic_load(&forced_enabled)),
@@ -363,6 +498,9 @@ NSDictionary *mulg_graphics_forced_resolution_report(void) {
         @"forcedTargetHeight": @(mulg_graphics_forced_target().height),
         @"gameResolutionRequest": game_requested ? [NSString stringWithFormat:@"%dx%d", game_width, game_height] : @"",
         @"forcedResolutionOverrides": @(atomic_load(&unity_overrides)),
+        @"unitySurfaceHooked": @(surfaceHooked),
+        @"unitySurfaceRequest": surfaceRequest,
+        @"unitySurfaceOverrides": @(surfaceOverrides),
     };
     os_unfair_lock_unlock(&unity_lock);
     return report;
@@ -376,6 +514,7 @@ void mulg_graphics_reset_forced_resolution_for_testing(void) {
     unity_display = nil; display_requested = false;
     display_request = display_applied = (CGSize){ 0, 0 };
     display_default_adopted = false; display_snapshot_source = @"none";
+    surface_reset();
     os_unfair_lock_unlock(&unity_lock);
     atomic_store(&forced_enabled, false);
     atomic_store(&forced_target, 0);

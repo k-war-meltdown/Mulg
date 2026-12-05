@@ -142,6 +142,12 @@ BOOL mulg_graphics_unity_apply_resolution(void);
 BOOL mulg_graphics_install_unity_display_hook(void);
 /// Main thread: re-sends the game's last Unity player request (raised, or its own when off) if that changed.
 BOOL mulg_graphics_unity_display_apply(void);
+/// Main thread: Unity players whose own render size never reaches the request above (HoYoverse's
+/// stripped players) get the target through -[DisplayConnection recreateSurface:]'s parameters.
+/// Asks Unity to rebuild its surface when that size changed; NO when nothing needed doing.
+BOOL mulg_graphics_unity_surface_apply(void);
+/// Main thread: Unity's own resize entry point on the render view, so it rebuilds its surface.
+void mulg_graphics_request_unity_surface_rebuild(void);
 /// Main thread, drawable-size path: gives the main layer the forced size, or back the game's own.
 BOOL mulg_graphics_forced_apply_main_layer(void);
 NSDictionary *mulg_graphics_forced_resolution_report(void);

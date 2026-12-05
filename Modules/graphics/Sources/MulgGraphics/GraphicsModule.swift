@@ -710,12 +710,15 @@ extension GraphicsModule {
         if enabled, !unityPlayerHookClaimed, mulg_graphics_install_unity_display_hook() {
             unityPlayerHookClaimed = true
             try? context?.hooks.claim("DisplayConnection.requestRenderingResolution:", owner: id, kind: .swizzle, privateAPI: false)
+            try? context?.hooks.claim("DisplayConnection.recreateSurface:", owner: id, kind: .swizzle, privateAPI: false)
         }
         let unity = mulg_graphics_unity_apply_resolution()
         // Any Unity player, also without IL2CPP names: re-sends its last rendering-size request.
         let nativeOutput = mulg_mobile_preset_output_update(enabled)
         let player = nativeOutput == .unsupported ? mulg_graphics_unity_display_apply() : false
-        if !unity && !player { _ = mulg_graphics_forced_apply_main_layer() }
+        // Stripped players whose render size bypasses that request: Unity's own surface parameters.
+        let surface = nativeOutput == .unsupported || !enabled ? mulg_graphics_unity_surface_apply() : false
+        if !unity && !player && !surface { _ = mulg_graphics_forced_apply_main_layer() }
         applyUnityRenderScale(enabled, nativeRequested: nativeRequested)
         #endif
     }
@@ -730,7 +733,10 @@ extension GraphicsModule {
             // The display can become available after startup/surface discovery. Retry its
             // normal resize request before asking an inner-scene adapter to match that size.
             let nativeOutput = mulg_mobile_preset_output_update(enabled)
-            if enabled && nativeOutput == .unsupported { _ = mulg_graphics_unity_display_apply() }
+            if enabled && nativeOutput == .unsupported {
+                _ = mulg_graphics_unity_display_apply()
+                _ = mulg_graphics_unity_surface_apply()
+            }
             self.nativeScene.reconcile(requested: nativeRequested, outputForced: enabled, metalFXActive: self.metalFXEnabled) {
                 _ = mulg_graphics_unity_render_scale_apply(false)
             }
