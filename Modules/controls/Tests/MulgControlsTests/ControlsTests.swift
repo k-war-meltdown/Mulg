@@ -919,7 +919,8 @@ struct DesktopMouseStartupTests {
         var now = ContinuousClock.now
         camera.moved(dx: 2, dy: 0, at: now)
         let original = try #require(injector.events.last?.id)
-        for _ in 0..<20 {
+        // Shorter than `gameplayRecoveryDeadline`: a burst of clicks inside it never restarts the sweep.
+        for _ in 0..<7 {
             #expect(dispatcher.dispatch(key: attack, pressed: true, source: .mouse))
             now += .milliseconds(8)
             camera.moved(dx: 2, dy: 0, at: now)
@@ -943,6 +944,37 @@ struct DesktopMouseStartupTests {
         now += .milliseconds(120)
         camera.moved(dx: 2, dy: 0, at: now)
         #expect(injector.events.last?.id == replacement)
+    }
+
+    @Test("Any input renews mouse look by its deadline, and a rested mouse always starts a fresh view finger")
+    func cameraHealsAfterInput() throws {
+        let injector = RecordingInjector(), dispatcher = ActionDispatcher()
+        let metrics = ScreenMetrics(bounds: injector.screenBounds)
+        let camera = CameraAction(element: MouseAreaElement(keyName: KeymapNames.mouseMove,
+            transform: KeyModelTransform(size: 25, xCoord: 0.5, yCoord: 0.5)), metrics: metrics,
+            injector: injector, dispatcher: dispatcher, liveMetrics: { metrics })
+        dispatcher.add(camera)
+
+        var now = ContinuousClock.now
+        camera.moved(dx: 2, dy: 0, at: now)
+        let original = try #require(injector.events.last?.id)
+        // An unmapped key or click: no touch of its own, but the sweep is renewed by the deadline.
+        camera.gameplayInteractionFinished(at: now)
+        var ids: [Int] = []
+        for _ in 0..<40 {
+            now += .milliseconds(8)
+            camera.moved(dx: 2, dy: 0, at: now)
+            if let id = injector.events.last?.id, ids.last != id { ids.append(id) }
+        }
+        #expect(ids.first == original && ids.count == 2, "exactly one renewal for one input")
+        #expect(camera.inputDiagnostics?["gestureRenewals"] == 1)
+
+        // A rest renews even with no input before it.
+        let renewed = try #require(ids.last)
+        now += CameraAction.restRenewalPause
+        camera.moved(dx: 2, dy: 0, at: now)
+        #expect(injector.events.last?.id != renewed)
+        #expect(camera.inputDiagnostics?["gestureRenewals"] == 2)
     }
 
     @Test("Actions loaded after router creation start mouse-look; attack holds independently of camera")

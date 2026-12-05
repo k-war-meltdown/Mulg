@@ -138,6 +138,16 @@ public final class ActionDispatcher {
 
     func ownsMouseView(_ registration: UInt64) -> Bool { mouseView?.id == registration }
 
+    /// Any key, click or layer change while the camera holds the mouse, mapped or not: the mouse-look
+    /// finger is renewed soon after (`CameraAction.moved`), so no input can leave the view dead.
+    public func cameraInputHappened() {
+        for action in layerActions[mouseViewLayer ?? 0] ?? [] {
+            guard let camera = action as? CameraAction,
+                  let registration = camera.mouseViewRegistration, ownsMouseView(registration) else { continue }
+            camera.gameplayInteractionFinished()
+        }
+    }
+
     /// While in camera mode, view motion and the held gameplay drag receive independent
     /// deliveries. Casting/aiming never steals the camera registration or changes cursor state.
     @discardableResult
@@ -249,13 +259,7 @@ public final class ActionDispatcher {
         case .ended:
             pressedIn.removeValue(forKey: key)
             for registration in owner.registrations { registration.handler(false) }
-            if owner.registrations.contains(where: \.renewsCamera) {
-                for action in layerActions[mouseViewLayer ?? 0] ?? [] {
-                    guard let camera = action as? CameraAction,
-                          let registration = camera.mouseViewRegistration, ownsMouseView(registration) else { continue }
-                    camera.gameplayInteractionFinished()
-                }
-            }
+            if owner.registrations.contains(where: \.renewsCamera) { cameraInputHappened() }
             return true
         }
     }
