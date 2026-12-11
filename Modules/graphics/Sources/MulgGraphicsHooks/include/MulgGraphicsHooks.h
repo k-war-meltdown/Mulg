@@ -105,6 +105,7 @@ NSDictionary *mulg_graphics_recent_render_pass_sizes(void);
 void mulg_graphics_set_scene_trace_enabled(BOOL enabled);
 /// Explicit graphics-debug sessions only; normal launches install no render-pass probe.
 void mulg_graphics_set_diagnostics_enabled(BOOL enabled);
+BOOL mulg_graphics_diagnostics_enabled(void);
 // Main-thread scope for a verified game allocator return address. Returns the previous scope.
 uintptr_t mulg_graphics_set_scene_apply_allocator(uintptr_t returnAddress);
 NSDictionary *mulg_graphics_scene_trace(void);

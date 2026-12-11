@@ -240,6 +240,7 @@ static void mulg_drawable_present_after_duration(id self, SEL _cmd, CFTimeInterv
 static MulgGraphicsHook install_buffer(Class cls);
 static MulgGraphicsHook install_drawable(Class cls);
 static MulgGraphicsHook install_queue4(Class cls);
+static BOOL drawable_callbacks_ready(id drawable);
 static void install_device(Class cls);
 static void discover_presentation_device(id<MTLDevice> device);
 static BOOL install_shader_device(Class cls);
@@ -254,7 +255,7 @@ static id discover_drawable(id drawable) {
     if (drawable) {
         if (!atomic_load_explicit(&game_drawable_seen, memory_order_relaxed))
             atomic_store_explicit(&game_drawable_seen, true, memory_order_relaxed);
-        install_drawable(object_getClass(drawable));
+        drawable_callbacks_ready(drawable);
         MulgPendingFrame *previous = nil;
         // Upscaling keys exist only once a MetalFX source layer was made, and the JIT key only
         // while a frame object is alive; clearing a key that cannot exist still takes the
@@ -365,21 +366,23 @@ static __thread int mulg_in_own_call = 0;
 
 static BOOL is_source_drawable(id drawable) {
     uintptr_t source = atomic_load_explicit(&mulg_source_address, memory_order_relaxed);
-    return source != 0 && [drawable respondsToSelector:@selector(layer)]
-        && address(physical_layer(drawable)) == source;
+    return source != 0 && address(physical_layer(drawable)) == source;
 }
 
 static CAMetalLayer *physical_layer(id drawable) {
     if (![drawable respondsToSelector:@selector(layer)]) return nil;
     SEL selector = @selector(layer);
-    Method method = class_getInstanceMethod(object_getClass(drawable), selector);
-    if (!method) return nil;
-    IMP current = method_getImplementation(method);
-    if (current == (IMP)mulg_drawable_layer) {
+    Class cls = object_getClass(drawable);
+    // Use the runtime's dispatch cache for the checked hook. A native override still
+    // needs its own method signature validated below, even on an inherited hook.
+    if (class_getMethodImplementation(cls, selector) == (IMP)mulg_drawable_layer) {
         return ((Getter)ORIGINAL(drawable, selector, mulg_drawable_layer))(drawable, selector);
     }
     // A rejected native override must still use its own getter, not an ancestor's saved IMP.
     // Guard unknown getters before interpreting their result as a layer object.
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return nil;
+    IMP current = method_getImplementation(method);
     char result[3] = {0};
     method_getReturnType(method, result, sizeof(result));
     if (strcmp(result, @encode(id)) != 0 || method_getNumberOfArguments(method) != 2) return nil;
@@ -390,7 +393,7 @@ static CAMetalLayer *physical_layer(id drawable) {
 
 static CAMetalLayer *mulg_drawable_layer(id self, SEL selector) {
     CAMetalLayer *source = ((Getter)ORIGINAL(self, selector, mulg_drawable_layer))(self, selector);
-    if (!mulg_in_own_call && mulg_engine_is_game_caller(__builtin_return_address(0))) {
+    if (upscaling_used() && !mulg_in_own_call && mulg_engine_is_game_caller(__builtin_return_address(0))) {
         MulgLayerOwner *owner = objc_getAssociatedObject(source, &kLayerOwnerKey);
         CAMetalLayer *visible = owner.layer;
         if (visible) return visible;
@@ -559,15 +562,40 @@ BOOL mulg_graphics_layer_can_upscale(CAMetalLayer *layer) {
         && [objc_getAssociatedObject(layer, &kPresentationPathKey) boolValue];
 }
 
+// Only cache system driver classes. A game can dispose a dynamically created
+// class and reuse its address, so it must keep its own discovery record.
+static BOOL system_driver_class(Class cls) {
+    const char *image = class_getImageName(cls);
+    return image && (!strncmp(image, "/System/", 8) || !strncmp(image, "/usr/lib/", 9));
+}
+
+// Presentation hooks are installed once per concrete class. Cache only successful
+// checks, independently of the render-pass probe which can be enabled later.
+static BOOL buffer_presentation_ready(Class cls) {
+    static __thread uintptr_t ready;
+    if (!cls) return NO;
+    if (address(cls) == ready) return YES;
+    MulgGraphicsHook needed = MulgGraphicsHookCommandBufferPresent | MulgGraphicsHookCommandBufferCommit;
+    if ((install_buffer(cls) & needed) != needed) return NO;
+    if (system_driver_class(cls)) ready = address(cls);
+    return YES;
+}
+
 static BOOL drawable_callbacks_ready(id drawable) {
+    static __thread uintptr_t ready;
+    Class cls = object_getClass(drawable);
+    if (!cls) return NO;
+    if (address(cls) == ready) return YES;
     MulgGraphicsHook needed = MulgGraphicsHookDrawablePresent | MulgGraphicsHookDrawablePresentedHandlers | MulgGraphicsHookDrawableLayer;
-    return (install_drawable(object_getClass(drawable)) & needed) == needed;
+    if ((install_drawable(cls) & needed) != needed) return NO;
+    if (system_driver_class(cls)) ready = address(cls);
+    return YES;
 }
 
 /// Learn from real native frames, not a startup probe. A source cannot prove its own path.
 static void note_presentation_path(id drawable, BOOL supported) {
-    if (![drawable respondsToSelector:@selector(layer)]) return;
     CAMetalLayer *layer = physical_layer(drawable);
+    if (!layer) return;
     supported = supported && drawable_callbacks_ready(drawable);
     if (upscaling_used() && objc_getAssociatedObject(layer, &kWrappedSourceKey)) {
         if (!supported && is_source_drawable(drawable)) {
@@ -699,8 +727,8 @@ static void mulg_set_drawable_size(CAMetalLayer *self, SEL _cmd, CGSize size) {
 /// The upscaled layer reports its source's (smaller) size to the game, which renders into the
 /// source's drawables.
 static CGSize mulg_drawable_size(CAMetalLayer *self, SEL _cmd) {
-    if (!mulg_in_own_call && mulg_engine_is_game_caller(__builtin_return_address(0))
-        && address(self) == atomic_load_explicit(&mulg_upscaled_address, memory_order_relaxed)) {
+    if (!mulg_in_own_call && address(self) == atomic_load_explicit(&mulg_upscaled_address, memory_order_relaxed)
+        && mulg_engine_is_game_caller(__builtin_return_address(0))) {
         CAMetalLayer *source = mulg_source_layer;
         if (source != nil) {
             return ((SizeGetter)previous_drawable_size)(source, _cmd);
@@ -710,10 +738,11 @@ static CGSize mulg_drawable_size(CAMetalLayer *self, SEL _cmd) {
 }
 
 static CGSize mulg_mtk_drawable_size(id self, SEL _cmd) {
-    if (!mulg_in_own_call && mulg_engine_is_game_caller(__builtin_return_address(0))) {
+    if (!mulg_in_own_call && (upscaling_used() || atomic_load(&mulg_render_height) > 0)
+        && mulg_engine_is_game_caller(__builtin_return_address(0))) {
         CAMetalLayer *layer = [self layer];
         if ([layer isKindOfClass:CAMetalLayer.class]) {
-            CAMetalLayer *source = objc_getAssociatedObject(layer, &kSourceKey);
+            CAMetalLayer *source = upscaling_used() ? objc_getAssociatedObject(layer, &kSourceKey) : nil;
             if (source) return real_drawable_size(source);
             if (address(layer) == atomic_load(&mulg_main_address) && atomic_load(&mulg_render_height) > 0)
                 return mulg_graphics_full_drawable_size(layer);
@@ -844,8 +873,7 @@ static id mulg_next_drawable(CAMetalLayer *self, SEL _cmd) {
 
 static BOOL is_main_drawable(id drawable) {
     uintptr_t main = atomic_load(&mulg_main_address);
-    return main != 0 && [drawable respondsToSelector:@selector(layer)]
-        && address(physical_layer(drawable)) == main;
+    return main != 0 && address(physical_layer(drawable)) == main;
 }
 
 /// An owned override leaves the thread's requested QoS intact. End it on every exit path,
@@ -925,8 +953,9 @@ static id<CAMetalDrawable> upscale(id<CAMetalDrawable> drawable, id<MTLCommandBu
         objc_setAssociatedObject(game, &kFramebufferOnlyKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         game.framebufferOnly = NO;
     }
-    NSUInteger budget = pending_budget(physical_layer(drawable), game);
-    retire_source_frames(physical_layer(drawable), budget > 0 ? budget - 1 : 0, NO);
+    CAMetalLayer *source = physical_layer(drawable);
+    NSUInteger budget = pending_budget(source, game);
+    retire_source_frames(source, budget > 0 ? budget - 1 : 0, NO);
     mulg_in_own_call += 1;
     id<CAMetalDrawable> output = discover_drawable(((Getter)previous_next_drawable)(game, @selector(nextDrawable)));
     mulg_in_own_call -= 1;
@@ -1133,6 +1162,16 @@ static void mark_jit_frame(id owner, id drawable) {
     }
 }
 
+static void finish_frame(id drawable, id acquisition, uintptr_t surface, uint64_t generation, id context) {
+    if (!drawable || acquisition != objc_getAssociatedObject(drawable, &kAcquisitionKey)) return;
+    if (upscaling_used() && objc_getAssociatedObject(physical_layer(drawable), &kWrappedSourceKey)
+        && !is_source_drawable(drawable)) return;
+    os_unfair_lock_lock(&jit_lock);
+    BOOL current = atomic_load(&mulg_main_address) == surface && generation == jit.generation;
+    os_unfair_lock_unlock(&jit_lock);
+    if (current) mulg_engine_frame_presented_in_context(context);
+}
+
 static void jit_presented(id owner) {
     // Most commits carry no frame. A frame is attached on the presenting path before this commit,
     // on its thread, so an unlocked look is enough to skip creating a lock object per command buffer.
@@ -1143,15 +1182,7 @@ static void jit_presented(id owner) {
         frame = objc_getAssociatedObject(owner, &kJITFrameKey);
         objc_setAssociatedObject(owner, &kJITFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!frame) return;
-    id drawable = frame->_drawable;
-    if (!drawable || frame->_acquisition != objc_getAssociatedObject(drawable, &kAcquisitionKey)) return;
-    if (upscaling_used() && objc_getAssociatedObject(physical_layer(drawable), &kWrappedSourceKey)
-        && !is_source_drawable(drawable)) return;
-    os_unfair_lock_lock(&jit_lock);
-    BOOL current = atomic_load(&mulg_main_address) == frame->_surface && frame->_generation == jit.generation;
-    os_unfair_lock_unlock(&jit_lock);
-    if (current) mulg_engine_frame_presented_in_context(frame->_context);
+    if (frame) finish_frame(frame->_drawable, frame->_acquisition, frame->_surface, frame->_generation, frame->_context);
 }
 
 @interface MulgBufferPresent : NSObject
@@ -1161,13 +1192,14 @@ static void jit_presented(id owner) {
 @property(nonatomic) SEL selector;
 @property(nonatomic) CFTimeInterval value;
 @property(nonatomic) BOOL deferred;
+@property(nonatomic) uintptr_t frameSurface;
 @property(nonatomic) uint64_t jitGeneration;
 @property(nonatomic) uint64_t order;
 @end
 @implementation MulgBufferPresent
 @end
 
-static id intercept(id<MTLCommandBuffer> buffer, id drawable, BOOL presentationChecked);
+static id intercept(id<MTLCommandBuffer> buffer, id drawable, MulgBufferPresent *request);
 static void mulg_buffer_present(id self, SEL selector, id drawable);
 static void mulg_buffer_present_at_time(id self, SEL selector, id drawable, CFTimeInterval time);
 static void mulg_buffer_present_after_duration(id self, SEL selector, id drawable, CFTimeInterval duration);
@@ -1236,7 +1268,7 @@ static void reap_abandoned_presents(void) {
     int count = 0;
     os_unfair_lock_lock(&present_slots_lock);
     for (int i = 0; i < kPresentSlots; i++) {
-        if (present_slot_buffers[i] != nil || present_slot_requests[i] == nil) continue;
+        if (present_slot_requests[i] == nil || present_slot_buffers[i] != nil) continue;
         orphans[count++] = present_slot_requests[i];
         present_slot_requests[i] = nil;
         present_slot_addresses[i] = 0;
@@ -1255,7 +1287,10 @@ static void hold_present(id buffer, MulgBufferPresent *request) {
     os_unfair_lock_lock(&present_slots_lock);
     request.order = ++present_next_order;
     for (int i = 0; i < kPresentSlots; i++) {
-        if (present_slot_buffers[i] != nil) continue;
+        // Empty slots have no weak owner. Avoid a runtime weak load for every
+        // spare slot on every frame, but still reap all abandoned requests.
+        if (present_slot_requests[i] != nil && present_slot_buffers[i] != nil) continue;
+        if (stored && !present_slot_requests[i]) continue;
         present_slot_addresses[i] = 0;
         if (present_slot_requests[i] != nil) {
             // Its buffer was released without a commit: drop the request outside the lock.
@@ -1351,27 +1386,28 @@ int mulg_graphics_pending_present_count(void) {
 
 static void mulg_buffer_commit(id self, SEL _cmd) {
     NSArray<MulgBufferPresent *> *requests = take_presents(self);
-    pthread_override_t priority = NULL;
-    for (MulgBufferPresent *request in requests) {
-        if (request.acquisition == objc_getAssociatedObject(request.drawable, &kAcquisitionKey)) {
-            priority = begin_render_priority(request.drawable);
-            if (priority) break;
-        }
+    if (!requests) {
+        ((Commit)ORIGINAL(self, _cmd, mulg_buffer_commit))(self, _cmd);
+        jit_presented(self); // A partially hooked buffer can still carry a frame.
+        return;
     }
+    // A classic buffer already owns its frame context through the pending request.
+    // Keep the last main presentation for one notification after native commit,
+    // without attaching a second frame object and a private lock to the buffer.
+    MulgBufferPresent *frame = nil;
+    id shown = nil, acquisition = nil;
+    pthread_override_t priority = NULL;
     @try {
     for (MulgBufferPresent *request in requests) {
         id drawable = request.drawable;
         if (request.acquisition != objc_getAssociatedObject(drawable, &kAcquisitionKey)) continue;
-        id visible = request.deferred ? intercept(self, drawable, NO) : drawable;
+        if (!priority) priority = begin_render_priority(drawable);
+        id visible = request.deferred ? intercept(self, drawable, request) : drawable;
         if (!visible) continue;
-        if (request.deferred) {
-            @synchronized (mulg_lock(self)) {
-                MulgJITFrame *frame = objc_getAssociatedObject(self, &kJITFrameKey);
-                if (frame) {
-                    frame->_context = request.frameContext;
-                    frame->_generation = request.jitGeneration;
-                }
-            }
+        if (request.frameSurface) {
+            frame = request;
+            shown = visible;
+            acquisition = request.deferred ? objc_getAssociatedObject(visible, &kAcquisitionKey) : request.acquisition;
         }
         // Driver-scheduled presentation never performs a CPU wait. Pace submission once.
         objc_setAssociatedObject(visible, &kClassicPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1380,12 +1416,12 @@ static void mulg_buffer_commit(id self, SEL _cmd) {
     }
     ((Commit)ORIGINAL(self, _cmd, mulg_buffer_commit))(self, _cmd);
     } @finally { end_render_priority(priority); }
-    jit_presented(self);
+    if (frame) finish_frame(shown, acquisition, frame.frameSurface, frame.jitGeneration, frame.frameContext);
 }
 
 // MARK: - Command buffer presents
 
-static id intercept(id<MTLCommandBuffer> buffer, id drawable, BOOL presentationChecked) {
+static id intercept(id<MTLCommandBuffer> buffer, id drawable, MulgBufferPresent *request) {
     // Reuse this thread's coherent settings snapshot until a live change.
     MulgGraphicsConfig config = mulg_graphics_current_config();
     if (drawable == nil) {
@@ -1395,9 +1431,8 @@ static id intercept(id<MTLCommandBuffer> buffer, id drawable, BOOL presentationC
     @try {
     // Immediate presentation was validated by this very scheduling call.
     // Deferred source frames must revalidate when they reach commit instead.
-    if (!presentationChecked) {
-        MulgGraphicsHook required = MulgGraphicsHookCommandBufferPresent | MulgGraphicsHookCommandBufferCommit;
-        note_presentation_path(drawable, (install_buffer(object_getClass(buffer)) & required) == required);
+    if (request.deferred) {
+        note_presentation_path(drawable, buffer_presentation_ready(object_getClass(buffer)));
     }
     id result = drawable;
     // Only source drawables are marked: with MetalFX off, no associated object is written per
@@ -1406,8 +1441,12 @@ static id intercept(id<MTLCommandBuffer> buffer, id drawable, BOOL presentationC
         result = upscale(drawable, buffer);
         if (result == nil) return nil;
     }
-    if (!mulg_in_own_submission && is_main_drawable(result)) {
-        mark_jit_frame(buffer, result);
+    if (!mulg_in_own_submission) {
+        uintptr_t surface = atomic_load(&mulg_main_address);
+        if (surface && address(physical_layer(result)) == surface) {
+            if (request) request.frameSurface = surface;
+            else mark_jit_frame(buffer, result);
+        }
     }
     if (!mulg_in_own_submission && jit_watches(config, result)) {
         __weak id<MTLCommandBuffer> weakBuffer = buffer;
@@ -1426,13 +1465,12 @@ static id intercept(id<MTLCommandBuffer> buffer, id drawable, BOOL presentationC
 
 static void schedule_buffer_present(id self, SEL selector, id drawable, CFTimeInterval value) {
     BOOL source = is_source_drawable(drawable);
-    MulgGraphicsHook installed = install_buffer(object_getClass(self));
-    BOOL complete = (installed & (MulgGraphicsHookCommandBufferPresent | MulgGraphicsHookCommandBufferCommit))
-        == (MulgGraphicsHookCommandBufferPresent | MulgGraphicsHookCommandBufferCommit);
+    BOOL complete = buffer_presentation_ready(object_getClass(self));
     note_presentation_path(drawable, complete);
     if (source && !complete) return;
+    MulgBufferPresent *request = nil;
     if (complete && drawable) {
-        MulgBufferPresent *request = [MulgBufferPresent new];
+        request = [MulgBufferPresent new];
         request.drawable = drawable;
         request.acquisition = objc_getAssociatedObject(drawable, &kAcquisitionKey);
         request.frameContext = mulg_engine_frame_start_context();
@@ -1440,12 +1478,12 @@ static void schedule_buffer_present(id self, SEL selector, id drawable, CFTimeIn
         request.jitGeneration = jit.generation;
         os_unfair_lock_unlock(&jit_lock);
         request.selector = selector; request.value = value; request.deferred = source;
-        hold_present(self, request);
     }
-    if (!source) {
-        id visible = intercept(self, drawable, YES);
-        if (visible) native_buffer_present(self, selector, visible, value);
-    }
+    // Publish a fully initialized request before the driver can schedule it.
+    // MetalFX resolves its visible drawable only at commit, after game encoding.
+    id visible = source ? nil : intercept(self, drawable, request);
+    if (request) hold_present(self, request);
+    if (visible) native_buffer_present(self, selector, visible, value);
 }
 
 /// An Instruments interval ("present", io.mulg/graphics) around Mulg's share of each present.
@@ -1628,7 +1666,7 @@ static BOOL skip_present(id drawable, SEL how, CFTimeInterval value) {
 }
 
 static CFTimeInterval drawable_pace(id drawable, CFTimeInterval value, BOOL atTime) {
-    if (objc_getAssociatedObject(drawable, &kClassicPresentKey) && mulg_graphics_current_config().vsyncDisabled) return value;
+    if (mulg_graphics_current_config().vsyncDisabled && objc_getAssociatedObject(drawable, &kClassicPresentKey)) return value;
     return mulg_graphics_pace(drawable, value, atTime);
 }
 
@@ -1653,7 +1691,7 @@ static void mulg_drawable_present(id self, SEL _cmd) {
     pthread_override_t priority = begin_render_priority(self);
     in_present = 1;
     @try {
-    IMP afterDuration = ORIGINAL(self, @selector(presentAfterMinimumDuration:), mulg_drawable_present_after_duration);
+    IMP afterDuration = hold > 0 ? ORIGINAL(self, @selector(presentAfterMinimumDuration:), mulg_drawable_present_after_duration) : NULL;
     if (hold > 0 && afterDuration != NULL) {
         // Metal paces the frame, and the game waits in nextDrawable instead of drawing frames
         // nobody sees.
@@ -2952,6 +2990,10 @@ static MulgGraphicsHook install_buffer(Class cls) {
     }
 }
 
+BOOL mulg_graphics_diagnostics_enabled(void) {
+    return atomic_load_explicit(&graphics_diagnostics_enabled, memory_order_relaxed);
+}
+
 void mulg_graphics_set_diagnostics_enabled(BOOL enabled) {
     if (atomic_exchange(&graphics_diagnostics_enabled, enabled) == (bool)enabled || !enabled) return;
     Class cls = (__bridge Class)(void *)atomic_load(&mulg_buffer_class_address);
@@ -3008,13 +3050,13 @@ static MulgGraphicsHook install_queue4(Class cls) {
 
 static id mulg_new_buffer(id self, SEL selector) {
     id buffer = ((Getter)ORIGINAL(self, selector, mulg_new_buffer))(self, selector);
-    install_buffer(object_getClass(buffer));
+    buffer_presentation_ready(object_getClass(buffer));
     return buffer;
 }
 
 static id mulg_new_buffer_descriptor(id self, SEL selector, id descriptor) {
     id buffer = ((DescriptorFactory)ORIGINAL(self, selector, mulg_new_buffer_descriptor))(self, selector, descriptor);
-    install_buffer(object_getClass(buffer));
+    buffer_presentation_ready(object_getClass(buffer));
     return buffer;
 }
 
