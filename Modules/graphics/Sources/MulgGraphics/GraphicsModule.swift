@@ -719,21 +719,21 @@ extension GraphicsModule {
         // Stripped players whose render size bypasses that request: Unity's own surface parameters.
         let surface = nativeOutput == .unsupported || !enabled ? mulg_graphics_unity_surface_apply() : false
         if !unity && !player && !surface { _ = mulg_graphics_forced_apply_main_layer() }
-        applyUnityRenderScale(enabled, nativeRequested: nativeRequested)
+        applyUnityRenderScale(enabled, nativeRequested: nativeRequested, initialOutput: nativeOutput)
         #endif
     }
 
     /// The opt-in adapter replaces the legacy scaling path only after a successful capability
     /// probe. Output resolution, quality, MetalFX and viewport policies stay independent.
-    private func applyUnityRenderScale(_ enabled: Bool, nativeRequested: Bool) {
+    private func applyUnityRenderScale(_ enabled: Bool, nativeRequested: Bool, initialOutput: MulgNativeSceneState) {
         guard !closing else { return }
-        let check: @MainActor (Bool, Bool) -> Bool = { [weak self] enabled, nativeRequested in
+        let check: @MainActor (Bool, Bool, MulgNativeSceneState?) -> Bool = { [weak self] enabled, nativeRequested, output in
             guard let self, !self.closing else { return true }
             if self.resizing && enabled && nativeRequested { return false }
-            // The display can become available after startup/surface discovery. Retry its
-            // normal resize request before asking an inner-scene adapter to match that size.
-            let nativeOutput = mulg_mobile_preset_output_update(enabled)
-            if enabled && nativeOutput == .unsupported {
+            // The initial pass just requested this output. Only a later timer tick
+            // needs to retry discovery or request another surface rebuild.
+            let nativeOutput = output ?? mulg_mobile_preset_output_update(enabled)
+            if output == nil && enabled && nativeOutput == .unsupported {
                 _ = mulg_graphics_unity_display_apply()
                 _ = mulg_graphics_unity_surface_apply()
             }
@@ -753,7 +753,7 @@ extension GraphicsModule {
             if nativeOutput == .waiting || mulg_mobile_preset_output_owns_values() { return false }
             return !enabled || (self.unityRenderScaleUnavailable && !self.nativeScene.managesScene && !self.nativeScene.waitingForEngine)
         }
-        if check(enabled, nativeRequested) {
+        if check(enabled, nativeRequested, initialOutput) {
             unityRenderScaleTimer?.invalidate()
             unityRenderScaleTimer = nil
             return
@@ -762,7 +762,8 @@ extension GraphicsModule {
         unityRenderScaleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
             let finished = MainActor.assumeIsolated {
                 guard let self, let settings = self.context?.settings else { return true }
-                let finished = check(mulg_graphics_forced_resolution_enabled(), !self.coreOnly && settings.mulg.graphics.nativeSceneResolution)
+                let finished = check(mulg_graphics_forced_resolution_enabled(),
+                                     !self.coreOnly && settings.mulg.graphics.nativeSceneResolution, nil)
                 if finished { self.unityRenderScaleTimer = nil }
                 return finished
             }

@@ -266,7 +266,7 @@ static void diagnose(void *pipeline) {
         snprintf(buffer_values, sizeof buffer_values, "%.4fx%.4f", call_float(buffer_width, NULL), call_float(buffer_height, NULL));
 }
 
-static void find_statics(void *domain) {
+static void find_statics(void *domain, bool diagnostics) {
     size_t count = 0;
     void **assemblies = il2cpp.assemblies(domain, &count);
     for (size_t i = 0; assemblies && i < count; i++) {
@@ -284,7 +284,7 @@ static void find_statics(void *domain) {
             buffer_height = il2cpp.method(buffers, "get_heightScaleFactor", 0);
             buffer_resize = il2cpp.method(buffers, "ResizeBuffers", 2);
         }
-        void *cameras = camera_all ? NULL : il2cpp.class_from_name(image, "UnityEngine", "Camera");
+        void *cameras = !diagnostics || camera_all ? NULL : il2cpp.class_from_name(image, "UnityEngine", "Camera");
         if (cameras) camera_all = il2cpp.method(cameras, "get_allCameras", 0);
         void *quality = quality_looked_up ? NULL : il2cpp.class_from_name(image, "UnityEngine", "QualitySettings");
         if (quality) {
@@ -293,7 +293,7 @@ static void find_statics(void *domain) {
             quality_get = il2cpp.method(quality, "GetQualityLevel", 0);
             quality_set = il2cpp.method(quality, "SetQualityLevel", 2);
         }
-        if (pipeline_getter && buffer_looked_up && camera_all && quality_looked_up) return;
+        if (pipeline_getter && buffer_looked_up && (!diagnostics || camera_all) && quality_looked_up) return;
     }
 }
 
@@ -328,7 +328,10 @@ MulgUnityRenderScaleState mulg_graphics_unity_render_scale_apply(BOOL enabled) {
     void *domain = il2cpp.domain_get();
     if (!domain) return MulgUnityRenderScaleWaiting;
     // Before IL2CPP loaded its assemblies there is nothing to find; attach only once it runs.
-    if (!pipeline_getter || !buffer_looked_up || !camera_all) find_statics(domain);
+    // Stripped builds may never expose Camera.allCameras. Its absence must not
+    // trigger a full assembly scan on every normal resolution check.
+    bool diagnostics = mulg_graphics_diagnostics_enabled();
+    if (!pipeline_getter || !buffer_looked_up || (diagnostics && !camera_all)) find_statics(domain, diagnostics);
     if (!pipeline_getter) return MulgUnityRenderScaleWaiting;
     il2cpp.thread_attach(domain);
     if (enabled) reset_buffers();
@@ -352,7 +355,7 @@ MulgUnityRenderScaleState mulg_graphics_unity_render_scale_apply(BOOL enabled) {
                pipeline_name, scale_path, scale_members);
     }
     apply_extra_scales(pipeline, enabled);
-    if (diagnose_tick++ % 5 == 0) diagnose(pipeline);
+    if (diagnostics && diagnose_tick++ % 5 == 0) diagnose(pipeline);
     float current = -1, wanted;
     if (get_scale) current = call_float(get_scale, pipeline);
     else if (scale_field) il2cpp.field_get(pipeline, scale_field, &current);
@@ -401,10 +404,14 @@ MulgUnityRenderScaleState mulg_graphics_unity_render_scale_apply(BOOL enabled) {
 /// game's own level comes back if Mulg's is still the one in use.
 enum { QualityLimit = 3 };
 void mulg_graphics_unity_quality_apply(BOOL enabled) {
+    // Reading the quality names creates a managed array. Skip inactive polls,
+    // but keep checking until a previously overridden level can be restored.
+    bool diagnostics = mulg_graphics_diagnostics_enabled();
+    if (!enabled && quality_game < 0 && !diagnostics) return;
     if (!resolve_il2cpp()) return;
     void *domain = il2cpp.domain_get();
     if (!domain) return;
-    if (!quality_looked_up) find_statics(domain);
+    if (!quality_looked_up) find_statics(domain, diagnostics);
     if (!quality_names || !quality_get || !quality_set) return;
     il2cpp.thread_attach(domain);
     void *names = call_object(quality_names, NULL);
