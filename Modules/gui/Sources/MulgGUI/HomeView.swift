@@ -394,6 +394,18 @@ struct GameCard: View {
                                  set: { try? GameActions().setForcesRenderResolution($0, for: game.id) })) {
                 Label(String(localized: "Force selected resolution", bundle: .module), systemImage: "arrow.up.left.and.arrow.down.right")
             }
+            Button {
+                do {
+                    try GameActions().useAutomaticScalingForDialogs(game.id)
+                    resolution = .auto
+                } catch {
+                    settingsProblem = String(describing: error)
+                }
+            } label: {
+                Label(String(localized: "Use automatic scaling for stuck dialogs", bundle: .module), systemImage: "rectangle.expand.vertical")
+            }
+            .disabled(isRunning || starting || closing)
+            .help("Try this if a Terms or Privacy dialog stays open after you click Agree. Applies on next launch.")
         }
         .help(game.name)
         .accessibilityLabel(Text(game.name))
