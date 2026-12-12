@@ -126,7 +126,9 @@ public final class DisplayModule: GameModule {
             uncapFrameRate: !coreOnly && policy.uncap ? 1 : 0,
             capAtTarget: !coreOnly && policy.capAtTarget ? 1 : 0,
             targetFramesPerSecond: coreOnly ? 0 : Int32(policy.target),
-            fixedRefreshRate: coreOnly || variableRefresh || settings.mulg.graphics.vsyncOff ? 0 : Int32(displayMaximum),
+            // Turning off Metal sync does not change CADisplayLink's tick grid.
+            // A 120 Hz request on a fixed 180 Hz screen can still round down to 90.
+            fixedRefreshRate: coreOnly || variableRefresh ? 0 : Int32(displayMaximum),
             reportNominalThermalState: !coreOnly && settings.mulg.display.reportNominalThermalState ? 1 : 0,
             hideLowPowerMode: !coreOnly && settings.mulg.display.hideLowPowerMode ? 1 : 0,
             edrHeadroom: !coreOnly && settings.mulg.display.reportHDRHeadroom
@@ -346,7 +348,6 @@ public final class DisplayModule: GameModule {
         // independently of the display's frame-rate/power policy below.
         applyWindowPreferences(context)
         guard old.mulg.display != new.mulg.display || old.disableTimeout != new.disableTimeout
-            || old.mulg.graphics.vsyncOff != new.mulg.graphics.vsyncOff
             || old.mulg.engine.keepRunningUnfocused != new.mulg.engine.keepRunningUnfocused
             || old.resolution != new.resolution else { return }
         let wasSaving = old.mulg.display.batterySaverOnBattery && (onBattery || lowPowerMode)

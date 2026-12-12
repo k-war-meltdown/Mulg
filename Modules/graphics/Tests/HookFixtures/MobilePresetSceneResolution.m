@@ -1,6 +1,16 @@
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <mach/mach_vm.h>
+
+static unsigned int engineReads;
+static kern_return_t countEngineRead(vm_map_read_t task, mach_vm_address_t address, mach_vm_size_t size,
+                                    mach_vm_address_t destination, mach_vm_size_t *copied) {
+    engineReads++;
+    return mach_vm_read_overwrite(task, address, size, destination, copied);
+}
+#define mach_vm_read_overwrite countEngineRead
 #include "MulgMobilePresetSceneResolution.m"
+#undef mach_vm_read_overwrite
 MulgNativeSceneState mulg_post_process_output_update(BOOL enabled) { return MulgNativeSceneUnsupported; }
 BOOL mulg_post_process_output_owns_values(void) { return NO; }
 NSDictionary *mulg_post_process_output_report(void) { return @{}; }
@@ -26,7 +36,7 @@ static void *ready = &initialized;
 static void *dynamicReady[2] = {&initialized, &initialized};
 static uint8_t engineOutputState[64];
 static MulgForcedSize queuedOutput;
-static unsigned int outputRequests;
+static unsigned int outputRequests, deviceGets, publications;
 static void *fakeScreenVtable[3] = {NULL, NULL, &initialized};
 static void **fakeScreen = fakeScreenVtable;
 static BOOL screenManagerReady;
@@ -34,7 +44,7 @@ static void *screenManager(void) { return screenManagerReady ? &fakeScreen : NUL
 
 MulgForcedSize mulg_graphics_forced_target(void) { return output; }
 BOOL mulg_graphics_forced_resolution_enabled(void) { return YES; }
-static void *getDevice(void) { return &device; }
+static void *getDevice(void) { deviceGets++; return &device; }
 static void *getSettings(void) { return &settings; }
 static void *getClass(int32_t index) { return index == 0x4755 ? &recordClass : index == 0x9581 ? &settingsClass : index == 0x9587 ? &dynamicClass : NULL; }
 static int32_t getQuality(void) { return quality; }
@@ -46,6 +56,7 @@ static bool hasPatch(int32_t method) { (void)method; return patched; }
 static float getUserScale(void) { return userScale; }
 static float getDynamicScale(void) { return dynamicScale; }
 static void publish(void) {
+    publications++;
     Record *record = records.items[MAX(0, MIN(quality - 1, (int)records.count - 1))];
     if (rejectPublish && record->size.width == screen.width) return;
     if (rejectRestore && record->size.width != screen.width) return;
@@ -116,6 +127,13 @@ int main(void) { @autoreleasepool {
     assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneApplied && mobileOutput.acknowledged);
     // Scale is deliberately stale until the scene adapter refreshes the game's own publisher.
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied && settings.scale == 1);
+    // Steady 4K checks share adjacent engine reads and leave the accepted scene alone.
+    unsigned int reads = engineReads, gets = deviceGets, published = publications;
+    assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneApplied);
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied);
+    assert(engineReads - reads <= 21 && deviceGets - gets == 1);
+    assert(outputRequests == 1 && publications == published);
+    assert(first.size.width == 3840 && first.size.height == 2160 && settings.scale == 1);
     assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored);
     output = (MulgForcedSize){5120, 2880};
     assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneWaiting && mobileOutput.original.width == raw.width);
@@ -199,7 +217,9 @@ int main(void) { @autoreleasepool {
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
     dynamicScale = 1; dynamic.enabled = 1;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
-    dynamic.enabled = 0; userScale = 2;
+    dynamic.enabled = 0; settings.maximum = 0.9f;
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
+    settings.maximum = 2; userScale = 2;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
     userScale = 1; patched = YES;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);

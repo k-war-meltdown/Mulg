@@ -235,7 +235,7 @@ public final class GraphicsModule: GameModule {
             refreshesPerFrame: FrameLimiter.refreshesPerFrame(framesPerSecond: frameLimit.framesPerSecond,
                                                               refreshRate: frameLimit.refreshRate, vsyncEnabled: !vsyncOff),
             refreshPeriod: 1 / FrameLimiter.refreshRate(frameLimit.refreshRate),
-            variableRefresh: frameLimit.variableRefresh || vsyncOff ? 1 : 0,
+            variableRefresh: frameLimit.variableRefresh ? 1 : 0,
             justInTimeFrameStart: !coreOnly && !vsyncOff && settings.mulg.graphics.justInTimeFrameStart ? 1 : 0,
             vsyncDisabled: vsyncOff ? 1 : 0))
         if let mainLayer {
@@ -432,6 +432,8 @@ public final class GraphicsModule: GameModule {
         applyForcedResolution(context.settings)
         defer { writeRenderReport(layer: layer, context: context) }
         guard layer !== mainLayer else {
+            // Engines can restore display sync when rebuilding the same surface.
+            updateDisplaySync(context)
             if metalFXEnabled { startUpscaling(context: context) }
             return
         }
@@ -602,9 +604,10 @@ public final class GraphicsModule: GameModule {
             return
         }
         guard let mainLayer else { return }
-        if originalDisplaySync == nil { originalDisplaySync = context.bridge?.displaySyncEnabled?(on: mainLayer) }
         // An older bridge cannot safely restore the layer, so it must not change it.
-        if originalDisplaySync != nil { _ = context.bridge?.setDisplaySyncEnabled(false, on: mainLayer) }
+        guard let enabled = context.bridge?.displaySyncEnabled?(on: mainLayer) else { return }
+        if originalDisplaySync == nil { originalDisplaySync = enabled }
+        if enabled { _ = context.bridge?.setDisplaySyncEnabled(false, on: mainLayer) }
     }
 
     /// Falls back to native rendering; surface-local failures can recover on another surface.
