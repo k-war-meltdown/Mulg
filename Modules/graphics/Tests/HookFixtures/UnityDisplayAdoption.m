@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <assert.h>
 #include "MulgForcedResolution.m"
+#include "MulgRenderSurface.m"
 
 // This fixture intentionally has the Unity player ivar but NO requestedRenderingSize
 // getter, matching the installed Star Rail trampoline's Objective-C metadata.

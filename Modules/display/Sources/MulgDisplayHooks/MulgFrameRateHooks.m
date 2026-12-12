@@ -23,6 +23,7 @@
 
 #import <MulgEngineHooks.h>
 #include <limits.h>
+#include <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
@@ -43,6 +44,7 @@ static IMP previous_mtk_init_frame;
 static IMP previous_mtk_init_coder;
 
 static char kRequestedRangeKey;
+static char kCadenceKey;
 static NSHashTable<CADisplayLink *> *mulg_links;
 static NSHashTable *mulg_mtk_views;
 static char kRequestedMTKRateKey;
@@ -68,32 +70,83 @@ static CAFrameRateRange requested(CADisplayLink *link) {
     return range;
 }
 
+// A fixed screen can deliver only whole display-link intervals. A 120 Hz
+// maximum on a 180 Hz screen can select 90 Hz. For game links between half
+// and full refresh, request native ticks and deliver the selected average.
+// The associated object must not retain the target after link invalidation.
+@interface MulgLinkCadence : NSObject {
+@public
+    _Atomic(int) _targetFPS; // Written by rate setters, read on the link's run loop.
+    int _lastFPS;
+    CFTimeInterval _previous;
+    double _credit;
+}
+@end
+@implementation MulgLinkCadence
+@end
+
+static BOOL deliver_tick(MulgLinkCadence *cadence, CFTimeInterval timestamp) {
+    int fps = atomic_load_explicit(&cadence->_targetFPS, memory_order_relaxed);
+    // Only the callback touches the phase. Use actual timestamps so dropped
+    // ticks or a system-imposed lower rate do not get throttled a second time.
+    double elapsed = timestamp - cadence->_previous;
+    cadence->_previous = timestamp;
+    if (!fps || fps != cadence->_lastFPS || !isfinite(elapsed) || elapsed <= 0 || elapsed * fps >= 2) {
+        cadence->_lastFPS = fps;
+        cadence->_credit = 0;
+        return YES;
+    }
+    cadence->_credit += elapsed * fps;
+    if (cadence->_credit < 1 - 1e-5) return NO;
+    cadence->_credit = cadence->_credit >= 2 ? 0 : fmax(0, cadence->_credit - 1);
+    return YES;
+}
+
+typedef struct {
+    CAFrameRateRange range;
+    int cadenceFPS;
+} MulgLinkPolicy;
+
+static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink) {
+    int throttle = atomic_load(&mulg_throttle_fps);
+    if (throttle > 0) {
+        return (MulgLinkPolicy){ .range = CAFrameRateRangeMake(1, (float)throttle, (float)throttle) };
+    }
+    MulgDisplayConfig config = mulg_display_current_config();
+    CAFrameRateRange request = requested(link);
+    CAFrameRateRange range = mulg_display_apply_rules(request, config);
+    int target = config.targetFramesPerSecond;
+    int hz = config.fixedRefreshRate;
+    if (gameLink && config.uncapFrameRate && config.capAtTarget && target > 60
+        && target < hz && target > hz / 2) {
+        // Some games request a wide range but still prefer 60 inside it.
+        BOOL prefers60 = request.preferred >= 59 && request.preferred <= 61 && request.maximum >= target;
+        if (range.preferred == target || prefers60) {
+            range.maximum = range.preferred = (float)hz;
+            return (MulgLinkPolicy){ .range = range, .cadenceFPS = target };
+        }
+    }
+    return (MulgLinkPolicy){ .range = range };
+}
+
 /// Set while this thread is inside the original setter, so that if one setter calls the
 /// other internally, the inner call goes straight to the original instead of recursing.
 static __thread int mulg_applying = 0;
-static CAFrameRateRange effective(CADisplayLink *link);
-
-static void apply(CADisplayLink *link, CAFrameRateRange range) {
+static void apply(CADisplayLink *link, BOOL creating) {
+    MulgLinkCadence *cadence = objc_getAssociatedObject(link, &kCadenceKey);
+    MulgLinkPolicy policy = effective(link, cadence != nil);
+    if (creating && policy.range.maximum == 0 && policy.range.preferred == 0) return;
     // A native setter may finish after a newer game request or visibility update.
     // Reconcile outside shared locks so the last native write cannot leave stale rules.
     while (true) {
         mulg_applying += 1;
-        @try { ((SetFrameRateRange)previous_set_range)(link, @selector(setPreferredFrameRateRange:), range); }
+        @try { ((SetFrameRateRange)previous_set_range)(link, @selector(setPreferredFrameRateRange:), policy.range); }
         @finally { mulg_applying -= 1; }
-        CAFrameRateRange latest = effective(link);
-        if (CAFrameRateRangeIsEqualToRange(latest, range)) return;
-        range = latest;
+        if (cadence) atomic_store_explicit(&cadence->_targetFPS, policy.cadenceFPS, memory_order_relaxed);
+        MulgLinkPolicy latest = effective(link, cadence != nil);
+        if (latest.cadenceFPS == policy.cadenceFPS && CAFrameRateRangeIsEqualToRange(latest.range, policy.range)) return;
+        policy = latest;
     }
-}
-
-/// What the link should run at now: the throttle while hidden, otherwise the game's request
-/// with the uncap and cap rules applied.
-static CAFrameRateRange effective(CADisplayLink *link) {
-    int throttle = atomic_load(&mulg_throttle_fps);
-    if (throttle > 0) {
-        return CAFrameRateRangeMake(1, (float)throttle, (float)throttle);
-    }
-    return mulg_display_apply_rules(requested(link), mulg_display_current_config());
 }
 
 // MARK: - CADisplayLink
@@ -104,7 +157,7 @@ static void mulg_set_range(CADisplayLink *self, SEL _cmd, CAFrameRateRange range
         return;
     }
     remember(self, range);
-    apply(self, effective(self));
+    apply(self, NO);
 }
 
 static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
@@ -117,7 +170,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
     // Zero is the default range only when all three fields are zero. A positive
     // legacy FPS request needs a positive minimum for QuartzCore's range setter.
     remember(self, fps > 0 ? CAFrameRateRangeMake(1, rate, rate) : CAFrameRateRangeDefault);
-    apply(self, effective(self));
+    apply(self, NO);
 }
 
 /// Stands between a display link and the game's target so the engine can hold the callback
@@ -128,6 +181,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
     id _target;
     SEL _selector;
     BOOL _drivesFrames;
+    MulgLinkCadence *_cadence;
 }
 @end
 
@@ -136,6 +190,13 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 // tick before the game's frame. Build 865 required proof that this link presented the frame;
 // Unity presents on its render thread, so that proof never came for Genshin.
 - (void)tick:(CADisplayLink *)link {
+    if (_cadence) {
+        if (atomic_load_explicit(&_cadence->_targetFPS, memory_order_relaxed)) {
+            if (!deliver_tick(_cadence, link.timestamp)) return;
+        } else {
+            _cadence->_lastFPS = 0;
+        }
+    }
     id target = _target;
     SEL selector = _selector;
     _drivesFrames = mulg_engine_display_link_callback(_drivesFrames, ^{
@@ -145,6 +206,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 @end
 
 static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
+    MulgLinkCadence *cadence = nil;
     // Build 864: every link with a target goes through the proxy, which sends the selector with
     // objc_msgSend exactly as CADisplayLink does (forwarding targets included). Build 871 only
     // proxied one-argument callbacks; Unity's takes none, so Genshin's frames lost the proxy.
@@ -152,19 +214,26 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
         MulgFrameStartTarget *proxy = [MulgFrameStartTarget new];
         proxy->_target = target;
         proxy->_selector = selector;
+        // Only a game-owned, no-argument tick (including Unity's player loop).
+        // A callback taking the link may simulate from targetTimestamp - timestamp
+        // and must keep the system's actual callback interval and metadata.
+        Method callback = class_getInstanceMethod(object_getClass(target), selector);
+        if (callback && method_getNumberOfArguments(callback) == 2 &&
+            mulg_engine_is_game_caller((const void *)method_getImplementation(callback))) {
+            cadence = [MulgLinkCadence new];
+            proxy->_cadence = cadence;
+        }
         target = proxy;
         selector = @selector(tick:);
     }
     CADisplayLink *link = ((DisplayLinkFactory)previous_factory)(cls, _cmd, target, selector);
     if (link != nil) {
+        if (cadence) objc_setAssociatedObject(link, &kCadenceKey, cadence, OBJC_ASSOCIATION_RETAIN);
         os_unfair_lock_lock(&mulg_links_lock);
         [mulg_links addObject:link];
         os_unfair_lock_unlock(&mulg_links_lock);
         // A new link asks for "as fast as possible" until the game says otherwise.
-        CAFrameRateRange rules = effective(link);
-        if (rules.maximum != 0 || rules.preferred != 0) {
-            apply(link, rules);
-        }
+        apply(link, YES);
     }
     return link;
 }
@@ -239,7 +308,7 @@ void mulg_display_set_background_throttle(int framesPerSecond) {
     // previously forced rate; then the link throttle is applied below.
     for (id view in views) reapply_mtk_rate(view);
     for (CADisplayLink *link in links) {
-        apply(link, effective(link));
+        apply(link, NO);
     }
 }
 

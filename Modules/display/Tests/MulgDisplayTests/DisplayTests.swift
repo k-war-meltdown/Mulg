@@ -352,14 +352,35 @@ struct MetalKitRateLifetimeTests {
             #undef TARGET_OS_IPHONE
             #define TARGET_OS_IPHONE 1
             static Class fixture_lookup_class(const char *name);
+            // The iOS factory and legacy FPS setter are unavailable on macOS.
+            @interface FixtureLink : NSObject
+            @property(nonatomic) CFTimeInterval timestamp;
+            @property(nonatomic) CAFrameRateRange preferredFrameRateRange;
+            @property(nonatomic) NSInteger preferredFramesPerSecond;
+            @property(nonatomic, strong) id target;
+            @end
+            @implementation FixtureLink
+            + (instancetype)displayLinkWithTarget:(id)target selector:(SEL)selector {
+                FixtureLink *link = [self new]; link.target = target; return link;
+            }
+            @end
+            static BOOL gameCode;
+            #define mulg_engine_is_game_caller(imp) gameCode
+            #define CADisplayLink FixtureLink
             #define objc_getClass fixture_lookup_class
             #include "MulgFrameRateHooks.m"
             #undef objc_getClass
+            #undef CADisplayLink
+            #undef mulg_engine_is_game_caller
             #include <assert.h>
             @interface FixtureView : NSObject
             @property NSInteger preferredFramesPerSecond;
+            @property int ticks;
             @end
-            @implementation FixtureView @end
+            @implementation FixtureView
+            - (void)tick { self.ticks++; }
+            - (void)tickWithLink:(FixtureLink *)link {}
+            @end
             // A changed setter ABI must leave constructors alone as well.
             @interface FixtureBadMTKView : NSObject
             - (void)setPreferredFramesPerSecond:(int)fps;
@@ -374,11 +395,66 @@ struct MetalKitRateLifetimeTests {
             static Class fixture_lookup_class(const char *name) {
                 return strcmp(name, "MTKView") == 0 ? FixtureBadMTKView.class : objc_getClass(name);
             }
+            static void check_game_cadence(void) {
+                MulgDisplayConfig config = { .uncapFrameRate = 1, .capAtTarget = 1,
+                    .targetFramesPerSecond = 120, .fixedRefreshRate = 180 };
+                mulg_display_configure(config);
+                FixtureView *view = [FixtureView new];
+                FixtureLink *ui = [FixtureLink displayLinkWithTarget:view selector:@selector(tick)];
+                ui.preferredFramesPerSecond = 60;
+                assert(ui.preferredFrameRateRange.preferred == 120);
+                gameCode = YES;
+                FixtureLink *reader = [FixtureLink displayLinkWithTarget:view selector:@selector(tickWithLink:)];
+                assert(reader.preferredFrameRateRange.preferred == 120);
+                FixtureLink *link = [FixtureLink displayLinkWithTarget:view selector:@selector(tick)];
+                MulgLinkCadence *cadence = objc_getAssociatedObject(link, &kCadenceKey);
+                assert(cadence && link.preferredFrameRateRange.preferred == 180);
+                const int rates[][2] = {{180,120}, {144,120}, {165,120}, {120,116}, {120,90}};
+                for (int i = 0; i < 5; i++) {
+                    int hz = rates[i][0], target = rates[i][1];
+                    config.fixedRefreshRate = hz; config.targetFramesPerSecond = target;
+                    mulg_display_configure(config);
+                    link.preferredFramesPerSecond = 60;
+                    assert(link.preferredFrameRateRange.preferred == hz);
+                    view.ticks = 0;
+                    for (int tick = 0; tick < hz * 10; tick++) {
+                        link.timestamp = 1000.0 + tick / (double)hz;
+                        [(MulgFrameStartTarget *)link.target tick:link];
+                    }
+                    assert(view.ticks == target * 10);
+                }
+                // A slow source, a pause and a changed request must never queue catch-up callbacks.
+                for (int tick = 0; tick < 60; tick++) assert(deliver_tick(cadence, 1500.0 + tick / 60.0));
+                assert(deliver_tick(cadence, 1600.0));
+                assert(!deliver_tick(cadence, 1600.0 + 1.0 / 120));
+                mulg_display_set_background_throttle(10);
+                assert(link.preferredFrameRateRange.preferred == 10 && atomic_load(&cadence->_targetFPS) == 0);
+                link.preferredFramesPerSecond = 30;
+                mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.preferred == 30 && atomic_load(&cadence->_targetFPS) == 0);
+                config.fixedRefreshRate = 180; config.targetFramesPerSecond = 120;
+                mulg_display_configure(config);
+                link.preferredFrameRateRange = CAFrameRateRangeMake(30, 120, 60);
+                assert(link.preferredFrameRateRange.preferred == 180 && atomic_load(&cadence->_targetFPS) == 120);
+                config.fixedRefreshRate = 0;
+                mulg_display_configure(config); mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.preferred == 60 && atomic_load(&cadence->_targetFPS) == 0);
+                link.preferredFrameRateRange = CAFrameRateRangeMake(30, 90, 60);
+                assert(link.preferredFrameRateRange.preferred == 60 && atomic_load(&cadence->_targetFPS) == 0);
+                config.fixedRefreshRate = 240;
+                link.preferredFramesPerSecond = 60;
+                mulg_display_configure(config); mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.preferred == 120 && atomic_load(&cadence->_targetFPS) == 0);
+                mulg_display_configure((MulgDisplayConfig){0}); mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.preferred == 60);
+                link.target = nil;
+            }
             int main(void) { @autoreleasepool {
                 IMP constructor = class_getMethodImplementation(FixtureBadMTKView.class, @selector(initWithFrame:device:));
                 MulgDisplayHook attempted = 0;
                 assert(!(mulg_display_install_frame_rate_hooks(&attempted) & MulgDisplayHookMetalKitViewRate));
                 assert(class_getMethodImplementation(FixtureBadMTKView.class, @selector(initWithFrame:device:)) == constructor);
+                check_game_cadence();
                 mulg_links = [NSHashTable weakObjectsHashTable];
                 mulg_mtk_views = [NSHashTable weakObjectsHashTable];
                 FixtureView *unhooked = [FixtureView new]; unhooked.preferredFramesPerSecond = 60;
