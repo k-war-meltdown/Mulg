@@ -190,16 +190,26 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 // tick before the game's frame. Build 865 required proof that this link presented the frame;
 // Unity presents on its render thread, so that proof never came for Genshin.
 - (void)tick:(CADisplayLink *)link {
+    CFTimeInterval start = 0;
     if (_cadence) {
         if (atomic_load_explicit(&_cadence->_targetFPS, memory_order_relaxed)) {
-            if (!deliver_tick(_cadence, link.timestamp)) return;
+            start = link.timestamp;
+            if (!deliver_tick(_cadence, start)) return;
         } else {
             _cadence->_lastFPS = 0;
         }
     }
     id target = _target;
     SEL selector = _selector;
-    _drivesFrames = mulg_engine_display_link_callback(_drivesFrames, ^{
+    double elapsed = 0, interval = 0;
+    if (_drivesFrames) {
+        if (!start) start = link.timestamp;
+        if (start > 0) {
+            interval = link.targetTimestamp - start;
+            elapsed = CACurrentMediaTime() - start;
+        }
+    }
+    _drivesFrames = mulg_engine_display_link_callback_timed(_drivesFrames, elapsed, interval, ^{
         ((void (*)(id, SEL, id))objc_msgSend)(target, selector, link);
     });
 }

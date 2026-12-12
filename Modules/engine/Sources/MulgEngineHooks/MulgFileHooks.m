@@ -65,6 +65,8 @@ typedef struct {
     size_t count;
     BOOL repairDoubleSlash;
     char *patterns[4];
+    /// A candidate root begins with '/' and one of these bytes.
+    bool rootInitial[256];
     /// strlen(patterns[i] + 1), fixed with the snapshot: the hot path never measures a root again.
     size_t lengths[4];
 } MulgUnrealPaths;
@@ -99,6 +101,7 @@ void mulg_engine_configure_game_path_roots(NSArray<NSString *> *roots, BOOL lega
         }
         pattern[0] = '/'; memcpy(pattern + 1, path, length); pattern[length + 1] = '\0';
         next->lengths[next->count] = length;
+        next->rootInitial[(unsigned char)path[1]] = true;
         next->patterns[next->count++] = pattern;
     }
     if (next->count == 0) { free(next); next = NULL; }
@@ -143,12 +146,12 @@ const char *mulg_engine_fix_path(const char *path) {
     if (paths == NULL) return path;
     const char *last = NULL;
     // Scan left-to-right so repeated joins are independent of root ordering.
-    for (const char *cursor = path + (path[0] != '\0'); *cursor; ++cursor) {
-        if (*cursor != '/') continue;
+    for (const char *cursor = strchr(path + (path[0] != '\0'), '/'); cursor; cursor = strchr(cursor + 1, '/')) {
+        if (!paths->rootInitial[(unsigned char)cursor[1]]) continue;
         for (size_t i = 0; i < paths->count; ++i) {
             const char *root = paths->patterns[i] + 1;
             size_t length = paths->lengths[i];
-            // Roots start with '/' like the cursor: their second byte rejects almost every slash at once.
+            // More than one configured root can share an initial byte.
             if (cursor[1] != root[1] || strncmp(cursor, root, length)) continue;
             char boundary = cursor[length];
             if (boundary != '/' && boundary != '\0') continue;
