@@ -251,6 +251,8 @@ public struct GraphicsSettings: Codable, Sendable, Equatable {
     /// Requests the selected output size through the engine or its render view. A game may still
     /// render its private 3D scene at a smaller size. New games request the full desktop resolution.
     public var forceRenderResolution: Bool = true
+    /// Keep the saved preset for window shape, but let the game choose its render size.
+    public var menuCompatibility: Bool = false
     /// Ask a verified renderer API to match its internal scene scale to the selected output.
     /// Opt-in: unsupported engines retain their existing rendering; Off restores owned values.
     public var nativeSceneResolution: Bool = false
@@ -265,7 +267,7 @@ public struct GraphicsSettings: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case metalFX, fullScreenPerformanceMode, vsyncOff, raiseRenderThreadPriority, shaderArchive, justInTimeFrameStart, fullResolution
-        case forceRenderResolution, nativeSceneResolution, unityHighestQuality
+        case forceRenderResolution, menuCompatibility, nativeSceneResolution, unityHighestQuality
     }
 
     public init(from decoder: any Decoder) throws {
@@ -278,6 +280,7 @@ public struct GraphicsSettings: Codable, Sendable, Equatable {
         shaderArchive = try c.value(.shaderArchive, default: d.shaderArchive)
         justInTimeFrameStart = try c.value(.justInTimeFrameStart, default: d.justInTimeFrameStart)
         fullResolution = try c.value(.fullResolution, default: d.fullResolution)
+        menuCompatibility = try c.value(.menuCompatibility, default: d.menuCompatibility)
         forceRenderResolution = try c.value(.forceRenderResolution, default: d.forceRenderResolution)
         nativeSceneResolution = try c.value(.nativeSceneResolution, default: d.nativeSceneResolution)
         unityHighestQuality = try c.value(.unityHighestQuality, default: d.unityHighestQuality)

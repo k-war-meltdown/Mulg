@@ -87,8 +87,9 @@ public final class DisplayModule: GameModule {
             floating = settings.floatingWindow
             // Fixed pixel presets retain their own proportions at every window size.
             // Free and custom resizable proportions retain the user's existing policy.
-            aspectWidth = settings.fixedRenderSize?.width ?? (resizable ? settings.resizableAspectRatioWidth : 0)
-            aspectHeight = settings.fixedRenderSize?.height ?? (resizable ? settings.resizableAspectRatioHeight : 0)
+            let shape = settings.mulg.graphics.menuCompatibility ? settings.resolutionProportions : settings.fixedRenderSize
+            aspectWidth = shape?.width ?? (resizable ? settings.resizableAspectRatioWidth : 0)
+            aspectHeight = shape?.height ?? (resizable ? settings.resizableAspectRatioHeight : 0)
             rememberFrame = resizable
         }
     }

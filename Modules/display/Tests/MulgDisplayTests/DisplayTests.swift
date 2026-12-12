@@ -54,6 +54,20 @@ struct RendererCapPublicationTests {
 
 @Suite("ScreenGeometry")
 struct ScreenGeometryTests {
+    @Test("Menu compatibility follows window density even for inverted fixed presets")
+    func menuScaling() {
+        var settings = GameSettings()
+        settings.resolution = ResolutionMode.native4K.rawValue
+        settings.inverseScreenValues = true
+        settings.mulg.graphics.menuCompatibility = true
+        let geometry = ScreenGeometry(settings: settings)
+        #expect(geometry.mode == .resizable && geometry.scale == 0)
+        #expect(settings.targetRenderHeight == nil)
+        #expect(settings.fixedRenderSize?.width == 3840)
+        settings.mulg.graphics.menuCompatibility = false
+        #expect(settings.targetRenderHeight == 2160)
+    }
+
     @Test("Resolution 0 means the game sees the real screen")
     func off() {
         var settings = GameSettings()

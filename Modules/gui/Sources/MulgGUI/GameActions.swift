@@ -170,6 +170,14 @@ public struct GameActions: Sendable {
         try edit(bundleIdentifier) { $0.mulg.graphics.forceRenderResolution = forced }
     }
 
+    public func usesMenuCompatibility(_ bundleIdentifier: String) -> Bool {
+        SettingsStore(paths: paths).load(bundleIdentifier: bundleIdentifier).settings.mulg.graphics.menuCompatibility
+    }
+
+    public func setMenuCompatibility(_ enabled: Bool, for bundleIdentifier: String) throws {
+        try edit(bundleIdentifier) { $0.mulg.graphics.menuCompatibility = enabled }
+    }
+
     public func usesNativeSceneResolution(_ bundleIdentifier: String) -> Bool {
         SettingsStore(paths: paths).load(bundleIdentifier: bundleIdentifier).settings.mulg.graphics.nativeSceneResolution
     }

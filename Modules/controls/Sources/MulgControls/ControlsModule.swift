@@ -611,13 +611,18 @@ public final class ControlsModule: GameModule {
 
     /// Native controller input needs no HUD shape. Touch presets can explicitly request
     /// their calibrated aspect; resizing keeps that shape instead of guessing a new HUD.
-    private func applyKeymapWindowShape(_ keymap: KeymappingData, context: ModuleContext) {
-        let settings = context.settings
-        var width = settings.resizableAspectRatioWidth, height = settings.resizableAspectRatioHeight
+    static func windowShape(for keymap: KeymappingData, settings: GameSettings) -> (width: Int, height: Int) {
+        if settings.mulg.graphics.menuCompatibility, let shape = settings.resolutionProportions { return shape }
         if settings.mulg.controls.playMode == .touch, keymap.mulgLockAspectRatio == true,
            let aspect = keymap.mulgAspectRatio, aspect.isFinite, aspect >= 1, aspect <= 4 {
-            width = Int((aspect * 900).rounded()); height = 900
+            return (Int((aspect * 900).rounded()), 900)
         }
+        return (settings.resizableAspectRatioWidth, settings.resizableAspectRatioHeight)
+    }
+
+    private func applyKeymapWindowShape(_ keymap: KeymappingData, context: ModuleContext) {
+        let settings = context.settings
+        let (width, height) = Self.windowShape(for: keymap, settings: settings)
         context.bridge?.applyWindowPreferences(hideTitleBar: settings.hideTitleBar,
             floating: settings.floatingWindow, aspectWidth: width, aspectHeight: height)
     }

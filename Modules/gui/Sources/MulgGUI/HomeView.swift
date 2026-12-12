@@ -394,6 +394,18 @@ struct GameCard: View {
                                  set: { try? GameActions().setForcesRenderResolution($0, for: game.id) })) {
                 Label(String(localized: "Force selected resolution", bundle: .module), systemImage: "arrow.up.left.and.arrow.down.right")
             }
+            .disabled(GameActions().usesMenuCompatibility(game.id))
+            Toggle(isOn: Binding(get: { GameActions().usesMenuCompatibility(game.id) }, set: { enabled in
+                do {
+                    try GameActions().setMenuCompatibility(enabled, for: game.id)
+                } catch {
+                    settingsProblem = String(describing: error)
+                }
+            })) {
+                Label(String(localized: "Menu compatibility", bundle: .module), systemImage: "display")
+            }
+            .disabled(isRunning || starting || closing)
+            .help("Use automatic scaling if menus or agreement dialogs stop responding. Applies on next launch.")
         }
         .help(game.name)
         .accessibilityLabel(Text(game.name))
