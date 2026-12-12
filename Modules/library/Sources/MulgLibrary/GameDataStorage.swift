@@ -251,8 +251,10 @@ public enum GameDataStorage {
         let files = FileManager.default
         var moved: [String] = []
         guard BundleTransaction.exists(local) else { return moved }
+        let keepCache = GameDataLayout.needsLocalCache(for: external)
         for item in try files.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
             let name = item.lastPathComponent
+            if keepCache && name == "Caches" { continue }
             guard !nativeLibraryNames.contains(name), !name.hasPrefix(".mulg-") else { continue }
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
@@ -276,6 +278,7 @@ public enum GameDataStorage {
 
     private static func populateNativeLibrary(_ local: URL, external: URL) throws {
         let files = FileManager.default
+        try GameDataLayout.prepareDownloadCache(localLibrary: local, externalLibrary: external)
         try sweepLocalLibrary(local, external: external)
         let preferences = local.appendingPathComponent("Preferences")
         if BundleTransaction.exists(preferences) {
