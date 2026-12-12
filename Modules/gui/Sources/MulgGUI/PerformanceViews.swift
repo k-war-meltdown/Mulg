@@ -219,11 +219,18 @@ public struct PerformanceTab: View {
                         OptionLabel("Menu compatibility", .restart, key: "mulg.graphics.menuCompatibility", owner: .graphics)
                     }
                     .help("Use automatic scaling throughout the game if buttons respond but menus stay open. Keeps the preset’s window shape and suspends forced rendering until switched off.")
-                    Toggle(isOn: $settings.mulg.graphics.forceRenderResolution) {
-                        OptionLabel(String(localized: "Force selected resolution", bundle: .module), .live, key: "mulg.graphics.forceRenderResolution", owner: .graphics)
+                    if SilverPalaceResolution.usesEnginePreset(settings) {
+                        Toggle(isOn: $settings.mulg.graphics.forceRenderResolution) {
+                            OptionLabel("Request 4K from Unreal", .restart, key: "mulg.graphics.forceRenderResolution", owner: .graphics)
+                        }
+                        .help("Request 2160p while keeping menu scaling automatic. An existing Engine.ini takes priority.")
+                    } else {
+                        Toggle(isOn: $settings.mulg.graphics.forceRenderResolution) {
+                            OptionLabel(String(localized: "Force selected resolution", bundle: .module), .live, key: "mulg.graphics.forceRenderResolution", owner: .graphics)
+                        }
+                        .disabled(settings.mulg.graphics.menuCompatibility)
+                        .help(String(localized: "Overrides the game's own resolution option: it renders at the window's pixel size for the selected resolution. Unity games are set through Unity itself; other games through their render surface. Costs GPU time; turn it off if the picture looks wrong.", bundle: .module))
                     }
-                    .disabled(settings.mulg.graphics.menuCompatibility)
-                    .help(String(localized: "Overrides the game's own resolution option: it renders at the window's pixel size for the selected resolution. Unity games are set through Unity itself; other games through their render surface. Costs GPU time; turn it off if the picture looks wrong.", bundle: .module))
                     Toggle(isOn: $settings.mulg.graphics.unityHighestQuality) {
                         OptionLabel(String(localized: "Unity: highest quality level", bundle: .module), .live, key: "mulg.graphics.unityHighestQuality", owner: .graphics)
                     }
