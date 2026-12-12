@@ -87,11 +87,12 @@ static NSMutableArray *stalled;
 @interface AuditQueue4 : NSObject
 @property(nonatomic, strong) id device;
 @property(nonatomic) BOOL earlyPresent;
+@property(nonatomic) int signals;
 @end
 @implementation AuditQueue4
 - (void)waitForDrawable:(id)drawable {}
 - (void)signalDrawable:(id)drawable { if (self.earlyPresent) [drawable present]; }
-- (void)signalEvent:(id)event value:(uint64_t)value {}
+- (void)signalEvent:(id)event value:(uint64_t)value { self.signals++; }
 @end
 @interface BadBuffer : NSObject @end
 @implementation BadBuffer
@@ -466,12 +467,14 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         mulg_graphics_set_upscaling_layer(nil); queue.earlyPresent = NO;
         stalled = [NSMutableArray new]; stallProbes = YES;
+        int beforeStall = queue.signals;
         for (int i = 0; i < 8; i++) {
             AuditDrawable *frame = discover_drawable(acquire(main, @selector(nextDrawable)));
             [queue signalDrawable:frame]; [frame present];
         }
         MulgQueueEvent *event = objc_getAssociatedObject(queue, &kQueueEventKey);
         assert(stalled.count == 3 && atomic_load(&event->_probes) == 3);
+        assert(queue.signals - beforeStall == 3);
         assert(event->_probeQueue != own_queue(queue.device));
         AuditQueue4 *otherQueue = [AuditQueue4 new]; otherQueue.device = queue.device;
         AuditDrawable *otherFrame = discover_drawable(acquire(main, @selector(nextDrawable)));
@@ -563,6 +566,65 @@ int main(int argc, char **argv) { @autoreleasepool {
         mulg_graphics_configure(config);
         [frame presentAfterMinimumDuration:1.0 / 60];
         assert(fabs(frame.lastDuration - minimum) < 1e-9);
+        // The CPU already limits Vsync-off submissions. A second synthetic
+        // 8.33 ms minimum can round up to two 180 Hz refreshes on every frame.
+        config.vsyncDisabled = 1;
+        config.variableRefresh = 0;
+        mulg_graphics_configure(config);
+        AuditDrawable *direct = discover_drawable(acquire(main, @selector(nextDrawable)));
+        NativeLayerOverride *counted = [NativeLayerOverride new];
+        counted.layer = main;
+        mulg_graphics_pace(counted, 0, NO);
+        mulg_graphics_pace(counted, 0, NO);
+        assert(counted.reads == 2);
+        assert(scheduled_minimum(direct, 1.0 / 60, NO) == minimum);
+        assert(scheduled_minimum(direct, minimum, YES) == minimum);
+        AuditDrawable *secondary = acquire([CAMetalLayer layer], @selector(nextDrawable));
+        assert(scheduled_minimum(secondary, 1.0 / 60, YES) == minimum);
+        // Every other display callback arrives half a refresh late at 120/180.
+        // Keep 120 deadlines per second without accumulating lateness or bursting.
+        double phase = 1;
+        for (int i = 1; i <= 120; i++) {
+            double arrival = 1 + ceil(i * 1.5) / 180;
+            phase = submission_deadline(phase, arrival, minimum, config);
+            assert(fabs(phase - (1 + i * minimum)) < 1e-9);
+        }
+        assert(submission_deadline(phase, 2.1, minimum, config) == 2.1);
+        double late = phase + 1.9 * minimum;
+        assert(submission_deadline(phase, late, minimum, config) >= late - minimum / 2);
+        [direct presentAfterMinimumDuration:1.0 / 60];
+        assert(direct.lastDuration == 0);
+        [direct presentAfterMinimumDuration:minimum];
+        assert(direct.lastDuration == minimum);
+        [direct presentAfterMinimumDuration:0.125];
+        assert(direct.lastDuration == 0.125);
+        AuditBuffer *classic = [AuditBuffer new];
+        AuditDrawable *submitted = discover_drawable(acquire(main, @selector(nextDrawable)));
+        [classic presentDrawable:submitted afterMinimumDuration:1.0 / 60];
+        assert(classic.value == 1.0 / 60);
+        [classic commit];
+        [submitted presentAfterMinimumDuration:classic.value];
+        assert(submitted.lastDuration == 0);
+        [submitted presentAfterMinimumDuration:minimum];
+        assert(submitted.lastDuration == minimum);
+        AuditBuffer *pending = [AuditBuffer new];
+        AuditDrawable *transition = discover_drawable(acquire(main, @selector(nextDrawable)));
+        [pending presentDrawable:transition afterMinimumDuration:1.0 / 60];
+        config.refreshesPerFrame = 0;
+        mulg_graphics_configure(config);
+        [pending commit];
+        [transition presentAfterMinimumDuration:pending.value];
+        assert(transition.lastDuration == minimum);
+        config.refreshesPerFrame = 1.5;
+        mulg_graphics_configure(config);
+        [transition presentAfterMinimumDuration:pending.value];
+        assert(transition.lastDuration == minimum);
+        config.variableRefresh = 1;
+        mulg_graphics_configure(config);
+        assert(submission_deadline(phase, late, minimum, config) == late);
+        [direct presentAfterMinimumDuration:1.0 / 60];
+        assert(direct.lastDuration == minimum);
+        config.vsyncDisabled = 0;
         mulg_graphics_set_unlocked_frame_duration(0);
         config.variableRefresh = 0;
         mulg_graphics_configure(config);

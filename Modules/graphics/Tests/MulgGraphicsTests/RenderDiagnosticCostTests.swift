@@ -41,6 +41,8 @@ struct RenderDiagnosticCostTests {
             try run(binary.path, ["jit"])
             try run(binary.path, ["driver"])
             try run(binary.path, ["timing"])
+            try run(binary.path, ["metal4"])
+            try run(binary.path, ["ready"])
         } else {
             try run(binary.path, [])
         }

@@ -1210,27 +1210,31 @@ static void mulg_buffer_present_after_duration(id self, SEL selector, id drawabl
 // 1/120 s request intact even when it happens to match the unlock.
 static BOOL fractional_unlock(MulgGraphicsConfig config, CFTimeInterval minimum) {
     double ticks = config.refreshesPerFrame;
-    return !config.vsyncDisabled && !config.variableRefresh && ticks > 1 && ticks != floor(ticks)
+    return !config.variableRefresh && ticks > 1 && ticks != floor(ticks)
         && fabs(ticks * config.refreshPeriod - minimum) < 1e-9;
 }
 
-static CFTimeInterval scheduled_minimum(id drawable, CFTimeInterval requested) {
+static CFTimeInterval scheduled_minimum(id drawable, CFTimeInterval requested, BOOL tracked) {
     CFTimeInterval minimum = mulg_graphics_unlocked_duration(requested);
-    if (!(minimum < requested) || !fractional_unlock(mulg_graphics_current_config(), minimum)
+    MulgGraphicsConfig config = mulg_graphics_current_config();
+    if (!(minimum < requested) || !fractional_unlock(config, minimum)
         || !is_main_drawable(drawable)) return minimum;
+    // Keep the original duration available until we know whether the CPU
+    // paced this commit. The user can change the cap after scheduling.
+    if (config.vsyncDisabled && !tracked) return minimum;
     // Let the visible drawable (including a MetalFX replacement) decide
     // at presentation time. Unhooked drawables still need the normal unlock.
     IMP present = class_getMethodImplementation(object_getClass(drawable), @selector(presentAfterMinimumDuration:));
     return present == (IMP)mulg_drawable_present_after_duration ? requested : minimum;
 }
 
-static void native_buffer_present(id buffer, SEL selector, id drawable, CFTimeInterval value) {
+static void native_buffer_present(id buffer, SEL selector, id drawable, CFTimeInterval value, BOOL tracked) {
     IMP replacement = selector == @selector(presentDrawable:) ? (IMP)mulg_buffer_present
         : selector == @selector(presentDrawable:atTime:) ? (IMP)mulg_buffer_present_at_time
         : (IMP)mulg_buffer_present_after_duration;
     IMP original = ORIGINAL(buffer, selector, replacement);
     if (selector == @selector(presentDrawable:afterMinimumDuration:)) {
-        value = scheduled_minimum(drawable, value);
+        value = scheduled_minimum(drawable, value, tracked);
     }
     if (selector == @selector(presentDrawable:)) ((PresentDrawable)original)(buffer, selector, drawable);
     else ((PresentDrawableAtTime)original)(buffer, selector, drawable, value);
@@ -1459,9 +1463,10 @@ static void mulg_buffer_commit(id self, SEL _cmd) {
             acquisition = request.deferred ? objc_getAssociatedObject(visible, &kAcquisitionKey) : request.acquisition;
         }
         // Driver-scheduled presentation never performs a CPU wait. Pace submission once.
-        objc_setAssociatedObject(visible, &kClassicPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (mulg_graphics_current_config().vsyncDisabled) mulg_graphics_pace(visible, 0, NO);
-        if (request.deferred) native_buffer_present(self, request.selector, visible, request.value);
+        MulgGraphicsSnapshot timing = graphics_snapshot();
+        if (timing.config.vsyncDisabled) mulg_graphics_pace(visible, 0, NO);
+        objc_setAssociatedObject(visible, &kClassicPresentKey, @(timing.timing), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (request.deferred) native_buffer_present(self, request.selector, visible, request.value, YES);
     }
     native_commit(self, _cmd, (Commit)ORIGINAL(self, _cmd, mulg_buffer_commit), stale);
     } @finally { end_render_priority(priority); }
@@ -1532,7 +1537,7 @@ static void schedule_buffer_present(id self, SEL selector, id drawable, CFTimeIn
     // MetalFX resolves its visible drawable only at commit, after game encoding.
     id visible = source ? nil : intercept(self, drawable, request);
     if (request) hold_present(self, request);
-    if (visible) native_buffer_present(self, selector, visible, value);
+    if (visible) native_buffer_present(self, selector, visible, value, request != nil);
 }
 
 /// An Instruments interval ("present", io.mulg/graphics) around Mulg's share of each present.
@@ -1600,6 +1605,17 @@ static os_unfair_lock rhythm_lock = OS_UNFAIR_LOCK_INIT;
 /// Set inside a drawable present hook, so present methods calling each other are held once.
 static __thread int in_present = 0;
 
+// Keep a fractional fixed-display cadence anchored when a callback lands
+// between CPU deadlines. Discard debt after a missed frame, and never let
+// one late arrival compress the next interval below half the frame budget.
+static double submission_deadline(double last, double now, double hold, MulgGraphicsConfig config) {
+    double next = last + hold;
+    if (next >= now) return next;
+    double ticks = config.refreshesPerFrame;
+    if (!last || config.variableRefresh || ticks <= 1 || ticks == floor(ticks) || now - next >= hold) return now;
+    return MAX(next, now - hold / 2);
+}
+
 /// With a cap, `value` held to it: a present time (`atTime`) no earlier than the layer's last
 /// frame plus the hold, or an on-screen time no shorter than the hold. Without a cap, `value`.
 /// With Vsync, fixed-rate screens hold whole refreshes, half a refresh short so a frame due on a boundary is
@@ -1610,12 +1626,21 @@ static CFTimeInterval pace_frame(id drawable, CFTimeInterval value, BOOL atTime,
     MulgGraphicsConfig config = snapshot.config;
     unsigned generation = snapshot.timing;
     CFTimeInterval minimum = presentingDrawable && !atTime && value > 0 ? mulg_graphics_unlocked_duration(value) : value;
-    // Classic buffers with Vsync off already paced submission on the game thread.
-    if (presentingDrawable && config.vsyncDisabled && objc_getAssociatedObject(drawable, &kClassicPresentKey)) return minimum;
-    if (config.refreshesPerFrame <= 0 || !is_main_drawable(drawable)) return minimum;
+    // Never sleep on the driver's thread. Drop only the extra unlock-generated
+    // hold when the main drawable's commit used this same CPU pacing policy.
+    if (presentingDrawable && config.vsyncDisabled) {
+        NSNumber *classic = objc_getAssociatedObject(drawable, &kClassicPresentKey);
+        if (classic) {
+            if (minimum < value && fractional_unlock(config, minimum)
+                && classic.unsignedIntValue == generation && is_main_drawable(drawable)) return 0;
+            return minimum;
+        }
+    }
+    if (config.refreshesPerFrame <= 0) return minimum;
+    uintptr_t layer = atomic_load(&mulg_main_address);
+    if (!layer || address(physical_layer(drawable)) != layer) return minimum;
     // Use this same timing snapshot to relax a synthesized minimum and select its hold.
     value = minimum < value && fractional_unlock(config, minimum) ? 0 : minimum;
-    uintptr_t layer = address(physical_layer(drawable));
     CFTimeInterval now = CACurrentMediaTime();
     double period = config.refreshPeriod;
     os_unfair_lock_lock(&rhythm_lock);
@@ -1640,12 +1665,14 @@ static CFTimeInterval pace_frame(id drawable, CFTimeInterval value, BOOL atTime,
     CFTimeInterval hold = MIN(0.2, refreshes * period);
     CFTimeInterval early = config.variableRefresh ? 0 : period / 2;
     if (config.vsyncDisabled) {
-        CFTimeInterval due = MAX(now, rhythm->last + hold);
+        CFTimeInterval due = submission_deadline(rhythm->last, now, hold, config);
         rhythm->last = due;
         os_unfair_lock_unlock(&rhythm_lock);
         // A driver may ignore duration-based presents without Vsync. Bound the wait, outside
         // the shared lock, on the presenting thread; nested present hooks still pace only once.
-        while (generation == atomic_load(&mulg_timing_generation) && is_main_drawable(drawable)) {
+        // A drawable belongs to one layer throughout its acquisition. A surface
+        // switch changes the main address and timing generation, even on reuse.
+        while (generation == atomic_load(&mulg_timing_generation) && layer == atomic_load(&mulg_main_address)) {
             double remaining = MIN(0.005, due - CACurrentMediaTime());
             if (remaining <= 0) break;
             struct timespec delay = { 0, (long)(remaining * 1e9) };
@@ -1722,8 +1749,8 @@ CFTimeInterval mulg_graphics_pace(id drawable, CFTimeInterval value, BOOL atTime
 }
 
 static void track_direct_frame(id drawable) {
-    if (!mulg_in_own_submission && is_main_drawable(drawable)
-        && !objc_getAssociatedObject(drawable, &kClassicPresentKey)
+    if (!mulg_in_own_submission && !objc_getAssociatedObject(drawable, &kClassicPresentKey)
+        && is_main_drawable(drawable)
         && (!jit_frames_live() || !objc_getAssociatedObject(drawable, &kJITFrameKey))) mark_jit_frame(drawable, drawable);
 }
 
@@ -1954,9 +1981,7 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
             }
         }
         ((PresentDrawable)ORIGINAL(queue, _cmd, mulg_queue_signal_drawable))(queue, _cmd, drawable);
-        if (!source && !jit_watches(config, drawable)) {
-            return;
-        }
+        if (!source && !nativeSample) return;
         id<MTL4CommandQueue> gameQueue = queue;
         MulgQueueEvent *done = objc_getAssociatedObject(queue, &kQueueEventKey);
         if (done == nil) {
@@ -1972,11 +1997,7 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
             if (source && layer != nil) [current_delegate() layerUsesUnsupportedPresentPath:layer];
             return;
         }
-        uint64_t value = ++done->_value;
-        [gameQueue signalEvent:done->_event value:value];
-
         if (!source) {
-            if (!nativeSample) return;
             // A stalled game queue must not grow wait probes/callback records without bound.
             if (atomic_fetch_add(&done->_probes, 1) >= 3) {
                 atomic_fetch_sub(&done->_probes, 1);
@@ -1987,6 +2008,9 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
             if (!done->_probeQueue) done->_probeQueue = [gameQueue.device newCommandQueue];
             id<MTLCommandBuffer> probe = [done->_probeQueue commandBuffer];
             if (!probe) { atomic_fetch_sub(&done->_probes, 1); return; }
+            // Only signal the GPU when a timing probe can actually consume it.
+            uint64_t value = ++done->_value;
+            [gameQueue signalEvent:done->_event value:value];
             [probe encodeWaitForEvent:done->_event value:value];
             [probe addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                 atomic_fetch_sub(&done->_probes, 1);
@@ -2009,6 +2033,8 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
             if (completed.status != MTLCommandBufferStatusError) return;
             discard_pending(frame);
         }];
+        uint64_t value = ++done->_value;
+        [gameQueue signalEvent:done->_event value:value];
         [buffer encodeWaitForEvent:done->_event value:value];
         id output = upscale(drawable, buffer);
         if (output != nil) {

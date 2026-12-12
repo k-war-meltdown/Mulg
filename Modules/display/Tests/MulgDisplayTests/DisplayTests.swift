@@ -7,6 +7,26 @@ import MulgEngine
 
 @Suite("Renderer cap publication") @MainActor
 struct RendererCapPublicationTests {
+    @Test func fixedDisplayCadenceSurvivesDisablingMetalSync() {
+        let previous = mulg_display_current_config()
+        defer { mulg_display_configure(previous) }
+        for vsyncOff in [false, true] {
+            var settings = GameSettings()
+            settings.mulg.display.frameRateCap = 120
+            settings.mulg.display.frameCapBelowRefresh = false
+            settings.mulg.display.uncapFrameRate = true
+            settings.mulg.graphics.vsyncOff = vsyncOff
+            let paths = ContainerPaths(home: FileManager.default.temporaryDirectory)
+            let context = ModuleContext(bundleIdentifier: "cadence.test", paths: paths,
+                settingsStore: SettingsStore(paths: paths), settings: settings, launch: .normal, bridge: nil)
+            let display = DisplayModule()
+            display.displayChanged(to: 180, context: context)
+            let config = mulg_display_current_config()
+            #expect(config.fixedRefreshRate == 180)
+            #expect(config.targetFramesPerSecond == 120)
+        }
+    }
+
     @Test func sameRefreshDisplayChangeRefreshesHDRWithoutPublishingAnotherCap() {
         var settings = GameSettings()
         settings.mulg.display.reportHDRHeadroom = true
