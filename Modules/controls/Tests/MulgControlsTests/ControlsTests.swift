@@ -826,6 +826,20 @@ struct RawMouseCalibrationTests {
 
 @Suite("Native web pointer routing") @MainActor
 struct NativeInterfaceTests {
+    @Test func menuCompatibilityKeepsPresetAcrossKeymapReloads() {
+        var settings = GameSettings(), map = KeymappingData(bundleIdentifier: "game")
+        settings.resolution = ResolutionMode.native4K.rawValue
+        settings.mulg.controls.playMode = .touch
+        map.mulgAspectRatio = 4.0 / 3
+        map.mulgLockAspectRatio = true
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (1200, 900))
+        settings.mulg.graphics.menuCompatibility = true
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (3840, 2160))
+        settings.resolution = ResolutionMode.resizable.rawValue
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (1200, 900))
+    }
+
+
     final class Environment: InputEnvironment {
         var hidden = false
         func cursorPoint() -> CGPoint? { CGPoint(x: 100, y: 100) }

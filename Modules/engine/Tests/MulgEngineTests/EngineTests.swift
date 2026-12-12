@@ -429,6 +429,35 @@ struct ModuleHostTests {
 
 @Suite("Local runtime settings") @MainActor
 struct LocalSettingsTests {
+    @Test("Menu compatibility survives settings changes without replacing the saved preset")
+    func menuCompatibility() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = ContainerPaths(home: home)
+        let store = SettingsStore(paths: paths)
+        var saved = GameSettings(bundleIdentifier: "test.menu")
+        saved.resolution = ResolutionMode.native4K.rawValue
+        saved.mulg.graphics.menuCompatibility = true
+        try store.save(saved)
+        let context = ModuleContext(bundleIdentifier: saved.bundleIdentifier, paths: paths, settingsStore: store,
+                                    settings: saved, launch: .normal, bridge: nil)
+        #expect(context.settings.targetRenderHeight == nil)
+        #expect(!context.settings.mulg.graphics.forceRenderResolution)
+        #expect(context.settings.resolutionProportions?.width == 3840)
+        #expect(context.settings.resolutionProportions?.height == 2160)
+        #expect(context.updateSettings { $0.mulg.engine.muteWhenUnfocused.toggle() })
+        saved = store.load(bundleIdentifier: saved.bundleIdentifier).settings
+        #expect(saved.resolution == ResolutionMode.native4K.rawValue && saved.mulg.graphics.forceRenderResolution)
+        saved.resolution = ResolutionMode.custom.rawValue
+        saved.windowWidth = 1600
+        saved.windowHeight = 1000
+        try store.save(saved)
+        #expect(context.reloadSettings())
+        #expect(context.settings.resolution == ResolutionMode.custom.rawValue)
+        #expect(context.settings.resolutionProportions?.height == 1000)
+        #expect(!context.settings.mulg.graphics.forceRenderResolution)
+    }
+
     @Test("Local changes notify modules once; unchanged updates and reloads do not")
     func notifications() {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

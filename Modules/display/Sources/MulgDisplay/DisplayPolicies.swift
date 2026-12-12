@@ -22,6 +22,12 @@ public struct ScreenGeometry: Sendable, Equatable {
     }
 
     public init(settings: GameSettings) {
+        if settings.mulg.graphics.menuCompatibility {
+            // Use the window's backing scale, independent of fixed or inverted presets.
+            self.init(mode: .resizable, width: Double(settings.windowWidth), height: Double(settings.windowHeight),
+                      scale: settings.mulg.display.retina ? 0 : 1)
+            return
+        }
         let resolution = ResolutionMode(setting: settings.resolution)
         // Upstream: the inverse fix applies when adaptive display is on (any mode but off).
         let inverted = settings.inverseScreenValues && resolution != .off

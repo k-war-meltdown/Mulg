@@ -215,9 +215,14 @@ public struct PerformanceTab: View {
                         OptionLabel(String(localized: "Full resolution", bundle: .module), .restart, key: "mulg.graphics.fullResolution", owner: .graphics)
                     }
                     .help(String(localized: "The game renders at the screen's full pixel density even when its engine would choose less. Only MetalFX renders smaller.", bundle: .module))
+                    Toggle(isOn: $settings.mulg.graphics.menuCompatibility) {
+                        OptionLabel("Menu compatibility", .restart, key: "mulg.graphics.menuCompatibility", owner: .graphics)
+                    }
+                    .help("Use automatic scaling throughout the game if buttons respond but menus stay open. Keeps the preset’s window shape and suspends forced rendering until switched off.")
                     Toggle(isOn: $settings.mulg.graphics.forceRenderResolution) {
                         OptionLabel(String(localized: "Force selected resolution", bundle: .module), .live, key: "mulg.graphics.forceRenderResolution", owner: .graphics)
                     }
+                    .disabled(settings.mulg.graphics.menuCompatibility)
                     .help(String(localized: "Overrides the game's own resolution option: it renders at the window's pixel size for the selected resolution. Unity games are set through Unity itself; other games through their render surface. Costs GPU time; turn it off if the picture looks wrong.", bundle: .module))
                     Toggle(isOn: $settings.mulg.graphics.unityHighestQuality) {
                         OptionLabel(String(localized: "Unity: highest quality level", bundle: .module), .live, key: "mulg.graphics.unityHighestQuality", owner: .graphics)

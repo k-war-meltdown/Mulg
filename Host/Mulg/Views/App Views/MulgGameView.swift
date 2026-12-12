@@ -15,6 +15,7 @@ struct MulgGameView: View {
     @Binding var selected: MulgGame?
     @Binding var isList: Bool
 
+    @State private var scalingError: String?
     @StateObject var viewModel: MulgGameVM
 
     var body: some View {
@@ -52,6 +53,9 @@ struct MulgGameView: View {
                 })
                 Picker(selection: Binding(get: { viewModel.app.settings.settings.resolution },
                                           set: { setResolution($0) })) {
+                    if viewModel.app.settings.settings.resolution == ResolutionMode.auto.rawValue {
+                        Text("Automatic").tag(ResolutionMode.auto.rawValue)
+                    }
                     Text("iPad Pro (M5) screen").tag(7)
                     Text("4K native (3840 × 2160)").tag(8)
                     Text("5K native (5120 × 2880)").tag(9)
@@ -63,6 +67,19 @@ struct MulgGameView: View {
                                      set: { try? GameActions().setForcesRenderResolution($0, for: bundleIdentifier) })) {
                     Label("Force selected resolution", systemImage: "arrow.up.left.and.arrow.down.right")
                 }
+                .disabled(GameActions().usesMenuCompatibility(bundleIdentifier))
+                Toggle(isOn: Binding(get: { GameActions().usesMenuCompatibility(bundleIdentifier) }, set: { enabled in
+                    do {
+                        try GameActions().setMenuCompatibility(enabled, for: bundleIdentifier)
+                        viewModel.objectWillChange.send()
+                    } catch {
+                        scalingError = String(describing: error)
+                    }
+                })) {
+                    Label("Menu compatibility", systemImage: "display")
+                }
+                .disabled(viewModel.app.isStarting || GameWatcher.isRunning(bundleIdentifier))
+                .help("Use automatic scaling if menus or agreement dialogs stop responding. Applies on next launch.")
                 // The game either sees the iPad Pro (M5) CPU, or the Mac's cores and sizes its threads for all of them.
                 Picker(selection: Binding(get: { GameActions().usesEveryMacCore(bundleIdentifier) },
                                           set: { try? GameActions().setUsesEveryMacCore($0, for: bundleIdentifier) })) {
@@ -99,6 +116,13 @@ struct MulgGameView: View {
                     selected = nil
                     Task { await Uninstaller.removeCompletelyPopup(viewModel.app) }
                 })
+            }
+            .alert("Settings couldn't be saved", isPresented: Binding(
+                get: { scalingError != nil }, set: { if !$0 { scalingError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(scalingError ?? "")
             }
             .alert("alert.app.preferences", isPresented: $viewModel.showClearPreferencesAlert) {
                 Button("button.Proceed", role: .destructive) {

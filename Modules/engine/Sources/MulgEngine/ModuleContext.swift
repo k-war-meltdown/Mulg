@@ -45,8 +45,8 @@ public final class ModuleContext {
         self.bundleIdentifier = bundleIdentifier
         self.paths = paths
         self.settingsStore = settingsStore
-        self.settings = settings
         self.launchSettings = settings
+        self.settings = Self.forSession(settings, menuCompatibility: settings.mulg.graphics.menuCompatibility)
         self.launch = launch
         self.bridge = bridge
         self.events = events
@@ -54,6 +54,17 @@ public final class ModuleContext {
         self.hotkeys = hotkeys
         self.menus = menus
         self.notices = notices
+    }
+
+    // Display geometry is established at launch. Apply the same policy on every
+    // reload, including after a hotkey saves a setting while a menu is open.
+    private static func forSession(_ saved: GameSettings, menuCompatibility: Bool) -> GameSettings {
+        var effective = saved
+        effective.mulg.graphics.menuCompatibility = menuCompatibility
+        guard menuCompatibility else { return effective }
+        effective.mulg.graphics.forceRenderResolution = false
+        effective.mulg.graphics.nativeSceneResolution = false
+        return effective
     }
 
     public func logger(for module: ModuleID) -> Logger {
@@ -69,7 +80,9 @@ public final class ModuleContext {
         change(&candidate)
         guard candidate != old else { return true }
         do {
-            settings = try settingsStore.save(candidate, basedOn: old)
+            // The store merges only edited fields, keeping the original preset on disk.
+            let saved = try settingsStore.save(candidate, basedOn: old)
+            settings = Self.forSession(saved, menuCompatibility: launchSettings.mulg.graphics.menuCompatibility)
         } catch {
             logger(for: .engine).error("\(error.description, privacy: .public)")
             notices.show(Notice("Settings not saved", lines: ["The change could not be written. Try again."], style: .warning))
@@ -87,10 +100,12 @@ public final class ModuleContext {
     public func reloadSettings() -> Bool {
         guard FileManager.default.fileExists(atPath: paths.settingsFile(for: bundleIdentifier).path) else { return false }
         let loaded = settingsStore.load(bundleIdentifier: bundleIdentifier)
-        guard loaded.problem == nil, loaded.settings != settings else { return false }
+        guard loaded.problem == nil else { return false }
+        let next = Self.forSession(loaded.settings, menuCompatibility: launchSettings.mulg.graphics.menuCompatibility)
+        guard next != settings else { return false }
         let old = settings
-        settings = loaded.settings
-        events.publish(SettingsChanged(old: old, new: loaded.settings))
+        settings = next
+        events.publish(SettingsChanged(old: old, new: next))
         writeSettingsReport()
         return true
     }
