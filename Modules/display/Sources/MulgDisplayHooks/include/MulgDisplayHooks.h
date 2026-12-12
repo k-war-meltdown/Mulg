@@ -43,6 +43,8 @@ typedef struct {
     int capAtTarget;
     /// Target for uncapping and capping; 0 disables both.
     int targetFramesPerSecond;
+    /// Physical fixed refresh rate for game display links. Zero keeps native scheduling.
+    int fixedRefreshRate;
     /// Report NSProcessInfoThermalStateNominal (upstream always did).
     int reportNominalThermalState;
     /// Report Low Power Mode as off (upstream always did).

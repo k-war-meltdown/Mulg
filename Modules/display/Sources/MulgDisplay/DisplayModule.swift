@@ -125,6 +125,7 @@ public final class DisplayModule: GameModule {
             uncapFrameRate: !coreOnly && policy.uncap ? 1 : 0,
             capAtTarget: !coreOnly && policy.capAtTarget ? 1 : 0,
             targetFramesPerSecond: coreOnly ? 0 : Int32(policy.target),
+            fixedRefreshRate: coreOnly || variableRefresh || settings.mulg.graphics.vsyncOff ? 0 : Int32(displayMaximum),
             reportNominalThermalState: !coreOnly && settings.mulg.display.reportNominalThermalState ? 1 : 0,
             hideLowPowerMode: !coreOnly && settings.mulg.display.hideLowPowerMode ? 1 : 0,
             edrHeadroom: !coreOnly && settings.mulg.display.reportHDRHeadroom
@@ -262,6 +263,7 @@ public final class DisplayModule: GameModule {
     #endif
 
     func displayChanged(to refreshRate: Int, context: ModuleContext) {
+        let previousVariableRefresh = variableRefresh
         variableRefresh = Self.variableRefresh(context)
         #if canImport(UIKit) && !os(watchOS)
         Self.publishWindowGeometry()
@@ -269,7 +271,9 @@ public final class DisplayModule: GameModule {
         guard refreshRate != displayMaximum else {
             // Another display can have the same Hz but different HDR capabilities.
             reconfigure(context)
-            publishFrameLimit(context)
+            // Entering or leaving full-screen VRR can change link scheduling at the same Hz.
+            if previousVariableRefresh != variableRefresh { applyLimits(context) }
+            else { publishFrameLimit(context) }
             return
         }
         displayMaximum = refreshRate
@@ -341,6 +345,7 @@ public final class DisplayModule: GameModule {
         // independently of the display's frame-rate/power policy below.
         applyWindowPreferences(context)
         guard old.mulg.display != new.mulg.display || old.disableTimeout != new.disableTimeout
+            || old.mulg.graphics.vsyncOff != new.mulg.graphics.vsyncOff
             || old.mulg.engine.keepRunningUnfocused != new.mulg.engine.keepRunningUnfocused
             || old.resolution != new.resolution else { return }
         let wasSaving = old.mulg.display.batterySaverOnBattery && (onBattery || lowPowerMode)

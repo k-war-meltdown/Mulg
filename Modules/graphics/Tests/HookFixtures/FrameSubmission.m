@@ -20,6 +20,7 @@ BOOL mulg_engine_is_game_caller(const void *caller) { return gameCaller; }
 @property(nonatomic, strong) CAMetalLayer *layer;
 @property(nonatomic, strong) NSMutableArray *handlers;
 @property(nonatomic) double presentedTime;
+@property(nonatomic) double lastDuration;
 @property(nonatomic, strong) id texture;
 @end
 @implementation AuditDrawable
@@ -31,7 +32,7 @@ BOOL mulg_engine_is_game_caller(const void *caller) { return gameCaller; }
     for (MTLDrawablePresentedHandler handler in handlers) handler((id)self);
 }
 - (void)presentAtTime:(double)time { [self present]; }
-- (void)presentAfterMinimumDuration:(double)duration { [self present]; }
+- (void)presentAfterMinimumDuration:(double)duration { self.lastDuration = duration; [self present]; }
 @end
 static BOOL driverThread;
 static double driverSpent;
@@ -436,8 +437,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert(frameStarts == 2);
         AuditDrawable *reused = discover_drawable(acquire(main, @selector(nextDrawable)));
         AuditBuffer *staleBuffer = [AuditBuffer new];
-        [staleBuffer presentDrawable:reused]; discover_drawable(reused); [staleBuffer commit];
+        [staleBuffer presentDrawable:reused]; discover_drawable(reused);
+        mark_jit_frame(reused, reused);
+        [staleBuffer commit];
         assert(frameStarts == 2); // A buffer cannot retain ownership of a later acquisition.
+        [reused present]; assert(frameStarts == 3);
         puts("PASS: classic and drawable thread handoffs notify once; reuse clears ownership");
     } else if (strcmp(argv[1], "metal4") == 0) {
         config.justInTimeFrameStart = 1; config.refreshesPerFrame = 2; config.refreshPeriod = 1.0 / 60;
@@ -493,7 +497,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert(CACurrentMediaTime() - start > 0.08 && driverSpent < 0.04);
         // Changing the cap cancels a pending deadline instead of waiting out its old 200 ms.
         config.refreshesPerFrame = 12; mulg_graphics_configure(config);
-        id frame = acquire(main, @selector(nextDrawable));
+        AuditDrawable *frame = acquire(main, @selector(nextDrawable));
         mulg_graphics_pace(frame, 0, NO);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC * 20), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             MulgGraphicsConfig changed = config; changed.refreshesPerFrame = 0; mulg_graphics_configure(changed);
@@ -520,6 +524,50 @@ int main(int argc, char **argv) { @autoreleasepool {
         mulg_graphics_configure(config);
         assert(fabs(mulg_graphics_pace(frame, 0, NO) - config.refreshPeriod * 0.5) < 1e-8);
         assert(fabs(mulg_graphics_pace(frame, 0, NO) - config.refreshPeriod * 1.5) < 1e-8);
+        // The game's 60 FPS hold is first shortened to the unlock target.
+        // Rounding that minimum up on EVERY frame used to require 240 refreshes
+        // for 120 frames on a 180 Hz screen, instead of the available 180.
+        mulg_graphics_set_unlocked_frame_duration(1.0 / 120);
+        double minimum = mulg_graphics_unlocked_duration(1.0 / 60);
+        assert(minimum == 1.0 / 120);
+        for (int hz = 144; hz <= 180; hz += 36) {
+            config.refreshPeriod = 1.0 / hz; config.refreshesPerFrame = hz / 120.0;
+            mulg_graphics_configure(config);
+            int refreshes = 0;
+            for (int i = 0; i < 120; i++) {
+                if (i < 60) {
+                    [frame presentAfterMinimumDuration:1.0 / 60];
+                } else {
+                    AuditBuffer *next = [AuditBuffer new];
+                    [next presentDrawable:frame afterMinimumDuration:1.0 / 60];
+                    assert(next.value == 1.0 / 60);
+                    [frame presentAfterMinimumDuration:next.value];
+                }
+                refreshes += (int)ceil(frame.lastDuration * hz);
+            }
+            assert(refreshes == hz);
+        }
+        [frame presentAfterMinimumDuration:minimum];
+        assert(frame.lastDuration == minimum);
+        [frame presentAfterMinimumDuration:0.125];
+        assert(frame.lastDuration == 0.125);
+        assert(mulg_graphics_pace(frame, CACurrentMediaTime() + 1, YES) > CACurrentMediaTime());
+        AuditBuffer *changing = [AuditBuffer new];
+        [changing presentDrawable:frame afterMinimumDuration:1.0 / 60];
+        config.refreshesPerFrame = 0;
+        mulg_graphics_configure(config);
+        [frame presentAfterMinimumDuration:changing.value];
+        assert(frame.lastDuration == minimum);
+        config.refreshesPerFrame = 1.5;
+        config.variableRefresh = 1;
+        mulg_graphics_configure(config);
+        [frame presentAfterMinimumDuration:1.0 / 60];
+        assert(fabs(frame.lastDuration - minimum) < 1e-9);
+        mulg_graphics_set_unlocked_frame_duration(0);
+        config.variableRefresh = 0;
+        mulg_graphics_configure(config);
+        [frame presentAfterMinimumDuration:minimum];
+        assert(frame.lastDuration == minimum);
         printf("PASS: submission respects cap; driver callbacks spend %.3f seconds without cap sleeps\n", driverSpent);
     } else if (strcmp(argv[1], "timing") == 0) {
         config.justInTimeFrameStart = 1; config.refreshesPerFrame = 2; config.refreshPeriod = 1.0 / 60;

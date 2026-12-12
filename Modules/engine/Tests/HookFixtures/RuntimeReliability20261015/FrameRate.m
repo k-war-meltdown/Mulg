@@ -6,6 +6,7 @@
 #include <TargetConditionals.h>
 #include <assert.h>
 @interface FixtureLink:NSObject
+@property CFTimeInterval timestamp;
 @property CAFrameRateRange preferredFrameRateRange;
 @property NSInteger preferredFramesPerSecond;
 + (id)displayLinkWithTarget:(id)target selector:(SEL)selector;
@@ -14,6 +15,7 @@
 + (id)displayLinkWithTarget:(id)target selector:(SEL)selector{return [self new];}
 @end
 BOOL mulg_engine_display_link_callback(BOOL frames,void (^callback)(void)){callback();return frames;}
+BOOL mulg_engine_is_game_caller(const void *caller){return NO;}
 MulgSwizzleResult mulg_swizzle_checked_owned(const char *owner,Class cls,SEL sel,IMP replacement,IMP *previous,const char *result,NSArray *args){return MulgSwizzleResultMethodMissing;}
 MulgDisplayConfig mulg_display_current_config(void){return (MulgDisplayConfig){0};}
 CAFrameRateRange mulg_display_apply_rules(CAFrameRateRange range,MulgDisplayConfig config){return range;}
