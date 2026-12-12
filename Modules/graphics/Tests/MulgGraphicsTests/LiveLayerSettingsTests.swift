@@ -71,8 +71,14 @@ struct LiveLayerSettingsTests {
         first.displaySyncEnabled = false
         second.displaySyncEnabled = true
         module.mainLayerChanged(to: first, context: context)
+        first.displaySyncEnabled = true
+        module.mainLayerChanged(to: first, context: context)
+        #expect(!first.displaySyncEnabled)
         module.mainLayerChanged(to: second, context: context)
         #expect(!first.displaySyncEnabled && !second.displaySyncEnabled)
+        second.displaySyncEnabled = true
+        module.mainLayerChanged(to: second, context: context)
+        #expect(!second.displaySyncEnabled)
         context.updateSettings { $0.mulg.graphics.vsyncOff = false }
         module.settingsChanged(from: settings, context: context)
         #expect(!first.displaySyncEnabled && second.displaySyncEnabled)

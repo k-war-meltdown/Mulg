@@ -9,6 +9,7 @@
 #include <mach/mach_vm.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -79,13 +80,19 @@ static BOOL mobile_close(float a, float b) {
     return isfinite(a) && isfinite(b) && fabsf(a - b) < 0.0001f;
 }
 static BOOL mobile_record(void *record, MulgForcedSize *size) {
-    return record && mobile_reference(record, 0) == mobile.classFromDefinition(0x4755) &&
-        mobile_read((uint8_t *)record + 0x10, size, sizeof *size) && mobile_valid(*size);
+    struct { void *klass; uint8_t reserved[8]; MulgForcedSize size; } snapshot;
+    if (!mobile_read(record, &snapshot, sizeof snapshot) ||
+        snapshot.klass != mobile.classFromDefinition(0x4755) || !mobile_valid(snapshot.size)) return NO;
+    *size = snapshot.size;
+    return YES;
 }
 static BOOL mobile_scale(void *settings, float *value) {
-    return settings && mobile_reference(settings, 0) == mobile.classFromDefinition(0x9581) &&
-        mobile_read((uint8_t *)settings + 0x20, value, sizeof *value) &&
-        isfinite(*value) && *value >= 0.1f && *value <= 2.0f;
+    // The verified arm64 ABI places the class and scale at offsets 0x0 and 0x20.
+    struct MobileScaleSnapshot { void *klass; uint8_t reserved[0x18]; float scale; } snapshot;
+    if (!mobile_read(settings, &snapshot, offsetof(struct MobileScaleSnapshot, scale) + sizeof snapshot.scale) ||
+        snapshot.klass != mobile.classFromDefinition(0x9581)) return NO;
+    *value = snapshot.scale;
+    return isfinite(*value) && *value >= 0.1f && *value <= 2.0f;
 }
 
 static BOOL mobile_resolve(void) {
@@ -184,10 +191,17 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
     void *manager = mobile.screenManager();
     if (!manager || !mobile_reference(mobile_reference(manager, 0), 0x10))
         return mobile_output_result(MulgNativeSceneWaiting, @"Waiting for Unity's screen manager");
-    MulgForcedSize natural = {0, 0}, current = {0, 0};
-    BOOL naturalRead = mobile_read((void *)(mobile.outputState + 8), &natural, sizeof natural);
-    BOOL currentRead = mobile_read((void *)(mobile.outputState + 0x24), &current, sizeof current);
-    mobileOutput.stateReadable = naturalRead && currentRead;
+    // Read the natural and explicit sizes in one checked read on steady polls.
+    struct { MulgForcedSize natural; uint8_t reserved[0x14]; MulgForcedSize current; } sizes = {0};
+    mobileOutput.stateReadable = mobile_read((void *)(mobile.outputState + 8), &sizes, sizeof sizes);
+    if (!mobileOutput.stateReadable) {
+        // Keep individual diagnostic values if only one field can be read.
+        memset(&sizes, 0, sizeof sizes);
+        BOOL naturalRead = mobile_read((void *)(mobile.outputState + 8), &sizes.natural, sizeof sizes.natural);
+        BOOL currentRead = mobile_read((void *)(mobile.outputState + 0x24), &sizes.current, sizeof sizes.current);
+        mobileOutput.stateReadable = naturalRead && currentRead;
+    }
+    MulgForcedSize natural = sizes.natural, current = sizes.current;
     mobileOutput.natural = natural;
     mobileOutput.observed = current;
     if (!mobileOutput.stateReadable)
@@ -274,8 +288,7 @@ NSDictionary *mulg_mobile_preset_output_report(void) {
         @"resolvedWidth": @(mobileOutput.resolved.width), @"resolvedHeight": @(mobileOutput.resolved.height)};
 }
 
-static void *mobile_selected_record(int32_t platform) {
-    void *device = mobile.deviceSettings();
+static void *mobile_selected_record(void *device, int32_t platform) {
     void *array = mobile_reference(device, 0x18);
     uint32_t count = 0;
     if (!array || !mobile_read((uint8_t *)array + 0x18, &count, sizeof count) || !count || count > 32) return NULL;
@@ -290,9 +303,9 @@ static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
         mobileReason = @"No verified mobile scene-preset publisher for this engine build";
         return MulgNativeSceneUnsupported;
     }
-    if (!mobile_metadata_ready() ||
-        !mobile_reference((void *)mobile.dynamicFunctions, 0) ||
-        !mobile_reference((void *)mobile.dynamicFunctions, 8)) {
+    void *dynamicFunctions[2];
+    if (!mobile_metadata_ready() || !mobile_read((void *)mobile.dynamicFunctions, dynamicFunctions, sizeof dynamicFunctions) ||
+        !dynamicFunctions[0] || !dynamicFunctions[1]) {
         mobileReason = @"Waiting for engine metadata and graphics settings";
         return MulgNativeSceneWaiting;
     }
@@ -314,7 +327,7 @@ static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
         mobileReason = @"Waiting for the active custom renderer";
         return MulgNativeSceneWaiting;
     }
-    candidate->record = mobile_selected_record(platform);
+    candidate->record = mobile_selected_record(device, platform);
     if (!candidate->record) {
         mobileReason = @"The device scene-resolution presets are unavailable";
         return MulgNativeSceneWaiting;
@@ -340,13 +353,13 @@ static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
     }
     // The custom pipeline also has its own dynamic-resolution controller, independent
     // of Unity's ScalableBufferManager. Never disable that feature behind the user's back.
-    void *dynamic = mobile_reference(candidate->settings, 0x30);
-    uint8_t dynamicEnabled = 0;
-    float maximumScale = 0;
-    if (!dynamic || mobile_reference(dynamic, 0) != mobile.classFromDefinition(0x9587) ||
-        !mobile_read((uint8_t *)dynamic + 0x10, &dynamicEnabled, sizeof dynamicEnabled) || dynamicEnabled ||
-        !mobile_read((uint8_t *)candidate->settings + 0x24, &maximumScale, sizeof maximumScale) ||
-        !isfinite(maximumScale) || maximumScale < 1) {
+    // The limit is at 0x24 and the aligned dynamic-settings reference is at 0x30.
+    struct { uint8_t reservedScale[4]; float maximum; uint8_t reserved[8]; void *dynamic; } limits;
+    struct MobileDynamicSnapshot { void *klass; uint8_t reserved[8]; uint8_t enabled; } dynamic;
+    if (!mobile_read((uint8_t *)candidate->settings + 0x20, &limits, sizeof limits) ||
+        !mobile_read(limits.dynamic, &dynamic, offsetof(struct MobileDynamicSnapshot, enabled) + sizeof dynamic.enabled) ||
+        dynamic.klass != mobile.classFromDefinition(0x9587) || dynamic.enabled ||
+        !isfinite(limits.maximum) || limits.maximum < 1) {
         mobileReason = @"The custom renderer has an active or unverified scene-resolution limit";
         return MulgNativeSceneUnsupported;
     }
@@ -378,7 +391,7 @@ static BOOL mobile_restore(void) {
     // A quality/output change instead uses that scene's current game-owned policy.
     if (mobile.graphicsSettings() == mobile.target(mobileOwned.settings) &&
         mobile.width() == mobileOwned.replacement.width && mobile.height() == mobileOwned.replacement.height &&
-        mobile_selected_record(mobile.platform()) == record &&
+        mobile_selected_record(mobile.deviceSettings(), mobile.platform()) == record &&
         mobile_record(record, &current) && mobile_equal(current, mobileOwned.original)) {
         float restored = 0;
         if (!mobile_scale(mobile.target(mobileOwned.settings), &restored) ||
