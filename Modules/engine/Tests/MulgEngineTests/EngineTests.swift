@@ -652,6 +652,32 @@ struct GameDataBootstrapTests {
         #expect(try Data(contentsOf: external.appendingPathComponent("Documents/pack")) == Data("SDK download".utf8))
     }
 
+    @Test("Silver Palace's empty URLSession cache stays native and unrelated links survive")
+    func silverPalaceNativeCache() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let local = root.appendingPathComponent("Container/Data/Library")
+        let external = root.appendingPathComponent("Support/com.elementagames.silverpalace.apple/Data/Library")
+        let cache = local.appendingPathComponent("Caches")
+        let alias = root.appendingPathComponent("LinkedLibrary")
+        try files.createDirectory(at: external, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: external)
+        #expect(throws: CocoaError.self) {
+            try GameDataLayout.prepareDownloadCache(localLibrary: alias, externalLibrary: external)
+        }
+        #expect(!files.fileExists(atPath: external.appendingPathComponent("Caches").path))
+        try GameDataLayout.prepareDownloadCache(localLibrary: local, externalLibrary: external)
+        #expect(GameDataBootstrap.linkLibraryFolders(local: local, external: external) == ["Application Support"])
+        #expect(try cache.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false)
+        try files.removeItem(at: cache)
+        try files.createSymbolicLink(at: cache, withDestinationURL: root)
+        #expect(throws: CocoaError.self) {
+            try GameDataLayout.prepareDownloadCache(localLibrary: local, externalLibrary: external)
+        }
+        #expect(try files.destinationOfSymbolicLink(atPath: cache.path) == root.path)
+    }
+
     @Test("Empty and missing download folders become links to the game folder; files and macOS folders stay")
     func linksEmptyLibraryFolders() throws {
         let files = FileManager.default

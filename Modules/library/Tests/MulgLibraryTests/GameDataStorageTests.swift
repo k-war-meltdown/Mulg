@@ -70,6 +70,28 @@ struct GameDataStorageTests {
         #expect(try GameDataStorage.sweepLocalLibrary(local, external: external).isEmpty)  // nothing twice
     }
 
+    @Test func silverPalaceRepairsOnlyItsOwnCacheLinkAndKeepsDownloadStagingLocal() throws {
+        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let id = "com.elementagames.silverpalace.apple", paths = ContainerPaths(home: home)
+        let app = try fixture(home, id: id)
+        let local = paths.gameContainer(for: id).appendingPathComponent("Data/Library/Caches")
+        let root = try GameDataStorage.prepare(for: app, bundleIdentifier: id, paths: paths)
+        let external = root.appendingPathComponent("Data/Library/Caches")
+        try files.createDirectory(at: external, withIntermediateDirectories: true)
+        if files.fileExists(atPath: local.path) { try files.removeItem(at: local) }
+        try files.createSymbolicLink(at: local, withDestinationURL: external)
+        try Data("asset".utf8).write(to: external.appendingPathComponent("pack"))
+        try GameDataStorage.prepare(for: app, bundleIdentifier: id, paths: paths)
+        #expect(try local.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false)
+        #expect(try Data(contentsOf: external.appendingPathComponent("pack")) == Data("asset".utf8))
+        let downloads = local.appendingPathComponent("com.apple.nsurlsessiond/Downloads")
+        try files.createDirectory(at: downloads, withIntermediateDirectories: true)
+        try GameDataStorage.prepare(for: app, bundleIdentifier: id, paths: paths)
+        #expect(files.fileExists(atPath: downloads.path))
+        #expect(!files.fileExists(atPath: external.appendingPathComponent("com.apple.nsurlsessiond").path))
+    }
+
     @Test func freshInstallAndFutureDownloadsUseSupportFolderAndKeepHomeLinks() throws {
         let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: home) }

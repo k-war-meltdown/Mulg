@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Where a game's files live (PLAN.md §13.3): everything it downloads belongs in the folder chosen at
@@ -9,6 +10,47 @@ public enum GameDataLayout {
                                                          "Saved Application State", "SyncedPreferences"]
     /// Library folders games and frameworks download into; linked to the game folder before the game runs.
     public static let downloadLibraryNames = ["Caches", "Application Support"]
+
+    /// Silver Palace stages its startup patch through nsurlsessiond. That process refuses
+    /// symlinks above Library/Caches/com.apple.nsurlsessiond/Downloads (ELOOP). The game's
+    /// own directory APIs still return the external cache, where its assets remain.
+    public static func needsLocalCache(for externalLibrary: URL) -> Bool {
+        let owner = externalLibrary.deletingLastPathComponent().deletingLastPathComponent()
+        return owner.lastPathComponent == "com.elementagames.silverpalace.apple"
+            && owner.deletingLastPathComponent().lastPathComponent == "Support"
+    }
+
+    /// Called by both the launcher and the runtime, including upgrades opened directly.
+    /// Only detach the exact link Mulg created. Never remove a real directory or its contents.
+    public static func prepareDownloadCache(localLibrary: URL, externalLibrary: URL) throws {
+        guard needsLocalCache(for: externalLibrary) else { return }
+        let files = FileManager.default
+        let cache = localLibrary.appendingPathComponent("Caches", isDirectory: true)
+        let target = externalLibrary.appendingPathComponent("Caches", isDirectory: true)
+        if !files.fileExists(atPath: localLibrary.path) {
+            try files.createDirectory(at: localLibrary, withIntermediateDirectories: true)
+        }
+        guard try localLibrary.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: localLibrary.path])
+        }
+        if let link = try? files.destinationOfSymbolicLink(atPath: cache.path) {
+            guard link == target.path else {
+                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: cache.path])
+            }
+            // unlink cannot descend into a directory if another process replaces the link.
+            guard unlink(cache.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            do {
+                try files.createDirectory(at: cache, withIntermediateDirectories: false)
+            } catch {
+                try? files.createSymbolicLink(at: cache, withDestinationURL: target)
+                throw error
+            }
+        } else {
+            try files.createDirectory(at: cache, withIntermediateDirectories: true)
+        }
+    }
 
     /// An older restored Library can contain the sandbox's forwarding links. Once
     /// copied to their own destinations, those links point back to themselves and

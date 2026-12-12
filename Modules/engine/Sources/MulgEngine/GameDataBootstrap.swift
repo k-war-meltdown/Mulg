@@ -70,8 +70,10 @@ public final class GameDataBootstrap: NSObject {
         // first launch. Non-empty ones are moved by the app before the next launch (sweepLocalLibrary).
         let nativeHome = URL(fileURLWithPath: NSHomeDirectory())
         linkStandardFolders(local: nativeHome, external: data)
-        linkLibraryFolders(local: nativeHome.appendingPathComponent("Library"),
-                           external: data.appendingPathComponent("Library"))
+        let library = nativeHome.appendingPathComponent("Library")
+        let externalLibrary = data.appendingPathComponent("Library")
+        try GameDataLayout.prepareDownloadCache(localLibrary: library, externalLibrary: externalLibrary)
+        linkLibraryFolders(local: library, external: externalLibrary)
         // Publish owned roots before installing Foundation path builders, so
         // download SDK initialization sees the same paths as later C file I/O.
         // EngineCore later adds its real-home root and legacy Unreal policy.
@@ -94,6 +96,7 @@ public final class GameDataBootstrap: NSObject {
         guard (try? local.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return [] }
         var names = Set(GameDataLayout.downloadLibraryNames)
         names.formUnion((try? files.contentsOfDirectory(atPath: local.path)) ?? [])
+        if GameDataLayout.needsLocalCache(for: external) { names.remove("Caches") }
         return linkEmptyFolders(local: local, external: external, names: names.subtracting(GameDataLayout.nativeLibraryNames))
     }
 

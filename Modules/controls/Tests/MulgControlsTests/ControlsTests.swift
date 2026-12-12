@@ -826,19 +826,28 @@ struct RawMouseCalibrationTests {
 
 @Suite("Native web pointer routing") @MainActor
 struct NativeInterfaceTests {
-    @Test func menuCompatibilityKeepsPresetAcrossKeymapReloads() {
+    @Test("Loading a keymap cannot reset the user's resolution proportions")
+    func resolutionProportionsAfterKeymapLoad() {
         var settings = GameSettings(), map = KeymappingData(bundleIdentifier: "game")
-        settings.resolution = ResolutionMode.native4K.rawValue
         settings.mulg.controls.playMode = .touch
+        settings.resolution = ResolutionMode.native4K.rawValue
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (3840, 2160))
         map.mulgAspectRatio = 4.0 / 3
         map.mulgLockAspectRatio = true
-        #expect(ControlsModule.windowShape(for: map, settings: settings) == (1200, 900))
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (3840, 2160))
         settings.mulg.graphics.menuCompatibility = true
         #expect(ControlsModule.windowShape(for: map, settings: settings) == (3840, 2160))
+        settings.mulg.graphics.menuCompatibility = false
+        settings.resolution = ResolutionMode.display.rawValue
+        settings.windowWidth = 2560
+        settings.windowHeight = 1080
+        settings.customScaler = 1
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (2560, 1080))
         settings.resolution = ResolutionMode.resizable.rawValue
         #expect(ControlsModule.windowShape(for: map, settings: settings) == (1200, 900))
+        map.mulgLockAspectRatio = false
+        #expect(ControlsModule.windowShape(for: map, settings: settings) == (0, 0))
     }
-
 
     final class Environment: InputEnvironment {
         var hidden = false

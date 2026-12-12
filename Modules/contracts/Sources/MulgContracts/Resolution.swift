@@ -130,7 +130,8 @@ public enum ResolutionCalculator {
 }
 
 extension GameSettings {
-    /// Keep a preset's shape even when the game chooses the render size.
+    /// The selected resolution owns the window shape, including after a keymap reload.
+    /// Automatic and freely resizable windows can use separate window or keymap preferences.
     public var resolutionProportions: (width: Int, height: Int)? {
         switch ResolutionMode(setting: resolution) {
         case .p1080, .p1440, .p2160:
