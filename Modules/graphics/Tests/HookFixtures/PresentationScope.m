@@ -24,6 +24,11 @@ BOOL mulg_engine_is_game_caller(const void *caller) { return YES; }
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler { self.handler = handler; }
 @end
 
+@interface FixtureTimingBuffer : NSObject
+@property(nonatomic) double GPUEndTime;
+@end
+@implementation FixtureTimingBuffer @end
+
 @interface FixtureDelegate : NSObject <MulgGraphicsDelegate>
 @property(nonatomic) int samples;
 @end
@@ -59,23 +64,26 @@ int main(void) { @autoreleasepool {
     frame.handler((id<MTLDrawable>)frame);
     assert(delegate.samples == 1); // Even rebinding the same layer cannot revive an old sample.
 
-    watch_frame(frame, config, ^{ return 99.99; });
+    __attribute__((objc_precise_lifetime)) FixtureTimingBuffer *buffer = [FixtureTimingBuffer new]; buffer.GPUEndTime = 99.99;
+    watch_frame(frame, config, (id)buffer);
     mulg_graphics_set_main_layer(next);
     frame.handler((id<MTLDrawable>)frame);
     assert(applied_delay == 0);
     frame.layer = next;
-    watch_frame(frame, config, ^{ return 99.99; });
+    watch_frame(frame, config, (id)buffer);
     frame.handler((id<MTLDrawable>)frame);
     assert(applied_delay > 0); // Current feedback still converges.
     double delay = applied_delay;
     config.reportPresentTimes = 0; mulg_graphics_configure(config);
     assert(applied_delay == delay); // Unrelated settings do not reset the timing controller.
     frame.presentedTime += 1.0 / 60.0;
-    watch_frame(frame, config, ^{ return frame.presentedTime - 0.01; });
+    buffer.GPUEndTime = frame.presentedTime - 0.01;
+    watch_frame(frame, config, (id)buffer);
     frame.handler((id<MTLDrawable>)frame);
     assert(applied_delay > delay);
+    buffer.GPUEndTime = 99.99;
     for (int change = 0; change < 5; change++) {
-        watch_frame(frame, config, ^{ return 99.99; });
+        watch_frame(frame, config, (id)buffer);
         switch (change) {
             case 0: config.refreshesPerFrame = 2; break;
             case 1: config.refreshPeriod = 1.0 / 120; break;
@@ -91,7 +99,7 @@ int main(void) { @autoreleasepool {
     config.justInTimeFrameStart = 1; mulg_graphics_configure(config);
     frame.handler((id<MTLDrawable>)frame);
     assert(applied_delay == 0);
-    watch_frame(frame, config, ^{ return 99.99; });
+    watch_frame(frame, config, (id)buffer);
     frame.presentedTime = 100;
     frame.handler((id<MTLDrawable>)frame);
     assert(applied_delay > 0);

@@ -1063,7 +1063,7 @@ static BOOL jit_watches(MulgGraphicsConfig config, id drawable) {
     id _acquisition;
     uintptr_t _surface;
     uint64_t _generation;
-    double _ready, _shown, _frame, _late, _margin;
+    double _ready, _shown, _frame, _late, _margin, _gpuDuration;
     BOOL _consumed;
 }
 @end
@@ -1071,11 +1071,14 @@ static BOOL jit_watches(MulgGraphicsConfig config, id drawable) {
 @end
 
 /// Pair GPU and presentation observations in either callback order, without waiting on either.
-static void observe_frame(MulgFrameTiming *sample, double ready, double shown) {
+static void observe_frame(MulgFrameTiming *sample, double ready, double shown, double started) {
     if (!sample) return;
     @synchronized (sample) {
         if (sample->_consumed) return;
-        if (ready > 0 && isfinite(ready)) sample->_ready = ready;
+        if (ready > 0 && isfinite(ready)) {
+            sample->_ready = ready;
+            if (started > 0 && started < ready) sample->_gpuDuration = ready - started;
+        }
         if (shown > 0 && isfinite(shown)) sample->_shown = shown;
         if (sample->_ready <= 0 || sample->_shown <= 0) return;
         sample->_consumed = YES;
@@ -1096,9 +1099,13 @@ static void observe_frame(MulgFrameTiming *sample, double ready, double shown) {
             } else {
                 jit.delay += (sample->_shown - sample->_ready - sample->_margin) / 4;
             }
-            // Keep render-time headroom instead of using half the frame's budget for
-            // an optional input-latency wait. A miss recovers before learning resumes.
-            jit.delay = MAX(0, MIN(sample->_frame / 4, jit.delay));
+            // A queued frame can show plenty of compositor slack even when the GPU
+            // is saturated. Reserve at least the presenting buffer's execution time
+            // and the usual safety margin before delaying the next frame.
+            double budget = sample->_frame / 4;
+            if (sample->_gpuDuration > 0)
+                budget = MIN(budget, sample->_frame - sample->_gpuDuration - sample->_margin);
+            jit.delay = MAX(0, MIN(budget, jit.delay));
             jit.lastShown = sample->_shown;
             mulg_engine_set_frame_start_delay(jit.delay);
         }
@@ -1106,8 +1113,15 @@ static void observe_frame(MulgFrameTiming *sample, double ready, double shown) {
     }
 }
 
-/// `ready` can supply an already available classic GPU time; completion supplies late times.
-static MulgFrameTiming *watch_frame(id shown, MulgGraphicsConfig config, CFTimeInterval (^ready)(void)) {
+// Classic presentation can race completion. Use the same timestamps in either
+// callback, without retaining the command buffer through the drawable.
+static void observe_buffer(MulgFrameTiming *sample, id<MTLCommandBuffer> buffer, double shown) {
+    double ready = buffer.GPUEndTime;
+    double started = ready > 0 && [buffer respondsToSelector:@selector(GPUStartTime)] ? buffer.GPUStartTime : 0;
+    observe_frame(sample, ready, shown, started);
+}
+
+static MulgFrameTiming *watch_frame(id shown, MulgGraphicsConfig config, id<MTLCommandBuffer> buffer) {
     if (!is_main_drawable(shown) || !isfinite(config.refreshPeriod) || config.refreshPeriod <= 0
         || !isfinite(config.refreshesPerFrame) || config.refreshesPerFrame <= 0) return nil;
     uintptr_t surface = address(physical_layer(shown));
@@ -1128,8 +1142,9 @@ static MulgFrameTiming *watch_frame(id shown, MulgGraphicsConfig config, CFTimeI
     sample->_surface = surface; sample->_generation = generation;
     sample->_frame = frame; sample->_late = late;
     sample->_margin = MAX(kJustInTimeMargin, MIN(period / 2, frame / 4));
+    __weak id<MTLCommandBuffer> weakBuffer = buffer;
     [(id<MTLDrawable>)shown addPresentedHandler:^(id<MTLDrawable> presented) {
-        observe_frame(sample, ready(), presented.presentedTime);
+        observe_buffer(sample, weakBuffer, presented.presentedTime);
     }];
     return sample;
 }
@@ -1204,20 +1219,22 @@ static void mulg_buffer_present(id self, SEL selector, id drawable);
 static void mulg_buffer_present_at_time(id self, SEL selector, id drawable, CFTimeInterval time);
 static void mulg_buffer_present_after_duration(id self, SEL selector, id drawable, CFTimeInterval duration);
 
-// On fixed refresh, a synthesized 1/120 s minimum at 180 Hz would force
-// two refreshes on EVERY frame, overriding the pacer's one/two cadence.
-// Only relax minima that the unlock actually changed. Keep a game's own
-// 1/120 s request intact even when it happens to match the unlock.
-static BOOL fractional_unlock(MulgGraphicsConfig config, CFTimeInterval minimum) {
+// A second duration can round up to another refresh, even after CPU pacing
+// at or above the display rate. With Vsync on, keep the pacer's half-refresh
+// margin for integer ratios as well as its alternating fractional cadence.
+// Callers only relax synthesized unlock minima, never the game's own target.
+static BOOL paced_unlock(MulgGraphicsConfig config, CFTimeInterval minimum) {
     double ticks = config.refreshesPerFrame;
-    return !config.variableRefresh && ticks > 1 && ticks != floor(ticks)
+    // FrameLimiter uses zero when Vsync itself paces at the display rate.
+    if (!config.vsyncDisabled && ticks == 0) ticks = 1;
+    return !config.variableRefresh && ticks > 0 && (config.vsyncDisabled || ticks >= 1)
         && fabs(ticks * config.refreshPeriod - minimum) < 1e-9;
 }
 
 static CFTimeInterval scheduled_minimum(id drawable, CFTimeInterval requested, BOOL tracked) {
     CFTimeInterval minimum = mulg_graphics_unlocked_duration(requested);
     MulgGraphicsConfig config = mulg_graphics_current_config();
-    if (!(minimum < requested) || !fractional_unlock(config, minimum)
+    if (!(minimum < requested) || !paced_unlock(config, minimum)
         || !is_main_drawable(drawable)) return minimum;
     // Keep the original duration available until we know whether the CPU
     // paced this commit. The user can change the cap after scheduling.
@@ -1503,10 +1520,9 @@ static id intercept(id<MTLCommandBuffer> buffer, id drawable, MulgBufferPresent 
         }
     }
     if (!mulg_in_own_submission && jit_watches(config, result)) {
-        __weak id<MTLCommandBuffer> weakBuffer = buffer;
-        MulgFrameTiming *sample = watch_frame(result, config, ^{ return weakBuffer.GPUEndTime; });
+        MulgFrameTiming *sample = watch_frame(result, config, buffer);
         [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            if (completed.status != MTLCommandBufferStatusError) observe_frame(sample, completed.GPUEndTime, 0);
+            if (completed.status != MTLCommandBufferStatusError) observe_buffer(sample, completed, 0);
         }];
     }
     report_present_time(config, result);
@@ -1631,16 +1647,22 @@ static CFTimeInterval pace_frame(id drawable, CFTimeInterval value, BOOL atTime,
     if (presentingDrawable && config.vsyncDisabled) {
         NSNumber *classic = objc_getAssociatedObject(drawable, &kClassicPresentKey);
         if (classic) {
-            if (minimum < value && fractional_unlock(config, minimum)
+            if (minimum < value && paced_unlock(config, minimum)
                 && classic.unsignedIntValue == generation && is_main_drawable(drawable)) return 0;
             return minimum;
         }
     }
-    if (config.refreshesPerFrame <= 0) return minimum;
+    if (config.refreshesPerFrame <= 0) {
+        // At native fixed refresh, allow the next scanout without enabling a
+        // second limiter. Unmatched unlock targets and game holds stay intact.
+        if (minimum < value && paced_unlock(config, minimum) && is_main_drawable(drawable))
+            return config.refreshPeriod / 2;
+        return minimum;
+    }
     uintptr_t layer = atomic_load(&mulg_main_address);
     if (!layer || address(physical_layer(drawable)) != layer) return minimum;
     // Use this same timing snapshot to relax a synthesized minimum and select its hold.
-    value = minimum < value && fractional_unlock(config, minimum) ? 0 : minimum;
+    value = minimum < value && paced_unlock(config, minimum) ? 0 : minimum;
     CFTimeInterval now = CACurrentMediaTime();
     double period = config.refreshPeriod;
     os_unfair_lock_lock(&rhythm_lock);
@@ -1868,12 +1890,13 @@ static CFTimeInterval mulg_presented_time(id self, SEL _cmd) {
 // - for the MetalFX layer, Mulg's own command buffer waits for it and upscales into the game's
 //   layer, and the game's present of the source drawable presents that buffer's frame instead;
 // - native just-in-time feedback uses a bounded classic wait probe's GPU end time as a
-//   conservative completion bound, never the shared-event listener's CPU dispatch time.
+//   conservative completion bound. Neither a wait probe nor a separate upscale
+//   buffer measures the duration of the game's own Metal 4 workload.
 
 /// The event a game queue signals when a frame is done, and the last value signalled.
 @interface MulgQueueEvent : NSObject {
 @public
-    id<MTLSharedEvent> _event;
+    id<MTLEvent> _event;
     uint64_t _value;
     _Atomic(unsigned) _probes;
     id<MTLCommandQueue> _probeQueue;
@@ -1969,7 +1992,7 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
         // presentation observation before calling it, just as source encoding state is published.
         if (!source && is_main_drawable(drawable)) mark_jit_frame(drawable, drawable);
         if (!source && jit_watches(config, drawable) && drawable_callbacks_ready(drawable)) {
-            nativeSample = watch_frame(drawable, config, ^{ return 0.0; });
+            nativeSample = watch_frame(drawable, config, nil);
         }
         // Publish the encoding state before the native signal can wake another presenting thread.
         MulgPendingFrame *frame = source ? [MulgPendingFrame new] : nil;
@@ -1986,7 +2009,11 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
         MulgQueueEvent *done = objc_getAssociatedObject(queue, &kQueueEventKey);
         if (done == nil) {
             done = [MulgQueueEvent new];
-            done->_event = [gameQueue.device newSharedEvent];
+            // Both the probe and the upscale queue run on this device. No CPU
+            // listener or cross-device synchronization is needed for either.
+            id<MTLDevice> device = gameQueue.device;
+            if ([device respondsToSelector:@selector(newEvent)]) done->_event = [device newEvent];
+            if (!done->_event) done->_event = [device newSharedEvent];
             objc_setAssociatedObject(queue, &kQueueEventKey, done, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (done->_event == nil) {
@@ -2014,7 +2041,7 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
             [probe encodeWaitForEvent:done->_event value:value];
             [probe addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                 atomic_fetch_sub(&done->_probes, 1);
-                if (completed.status != MTLCommandBufferStatusError) observe_frame(nativeSample, completed.GPUEndTime, 0);
+                if (completed.status != MTLCommandBufferStatusError) observe_frame(nativeSample, completed.GPUEndTime, 0, 0);
             }];
             [probe commit];
             return;
@@ -2040,9 +2067,9 @@ static void mulg_queue_signal_drawable(id queue, SEL _cmd, id drawable) {
         if (output != nil) {
             mark_jit_frame(drawable, drawable);
             if (jit_watches(config, output)) {
-                MulgFrameTiming *sample = watch_frame(output, config, ^{ return 0.0; });
+                MulgFrameTiming *sample = watch_frame(output, config, nil);
                 [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                    if (completed.status != MTLCommandBufferStatusError) observe_frame(sample, completed.GPUEndTime, 0);
+                    if (completed.status != MTLCommandBufferStatusError) observe_frame(sample, completed.GPUEndTime, 0, 0);
                 }];
             }
             // Presented and committed by skip_present when the game presents the source drawable.
