@@ -672,7 +672,7 @@ struct GraphicsView: View {
             } header: {
                 Text("Render resolution")
             } footer: {
-                Text("Automatic uses the window's own pixels. With Retina on, 1080p, 1440p and 2160p target that many pixels tall at the window's shape; iPad, 4K, 5K and This display target their specified pixels. Full screen adds black bars when the shape differs. The output size and internal 3D scene size can differ.")
+                Text("Resizing keeps the proportions of the selected resolution. For free resizing, choose Resizable and Free and turn off any keymap aspect lock. Automatic uses the window’s own pixels. Full screen adds black bars when the shape differs. The game’s internal 3D resolution can differ from the output size.")
             }
             Section("Window") {
                 if settings.settings.resolution == 6 {
