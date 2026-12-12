@@ -47,7 +47,7 @@ static NSMutableArray *stalled;
 @property(nonatomic) MTLCommandBufferStatus status;
 @property(nonatomic) int commits;
 @property(nonatomic) BOOL gameEncoded;
-@property(nonatomic) double GPUEndTime;
+@property(nonatomic) double GPUStartTime, GPUEndTime;
 @end
 @implementation AuditBuffer
 - (instancetype)init { if ((self = [super init])) { _drawables = [NSMutableArray new]; _completions = [NSMutableArray new]; } return self; }
@@ -79,10 +79,14 @@ static NSMutableArray *stalled;
 @implementation AuditClassicQueue
 - (id)commandBuffer { return [AuditBuffer new]; }
 @end
-@interface AuditDevice : NSObject @end
+@interface AuditDevice : NSObject
+@property(nonatomic) int localEvents, sharedEvents;
+@property(nonatomic) BOOL failLocal;
+@end
 @implementation AuditDevice
 - (id)newCommandQueue { AuditClassicQueue *queue = [AuditClassicQueue new]; queue.device = self; return queue; }
-- (id)newSharedEvent { return [NSObject new]; }
+- (id)newEvent { self.localEvents++; return self.failLocal ? nil : [NSObject new]; }
+- (id)newSharedEvent { self.sharedEvents++; return [NSObject new]; }
 @end
 @interface AuditQueue4 : NSObject
 @property(nonatomic, strong) id device;
@@ -476,11 +480,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert(stalled.count == 3 && atomic_load(&event->_probes) == 3);
         assert(queue.signals - beforeStall == 3);
         assert(event->_probeQueue != own_queue(queue.device));
+        AuditDevice *device = queue.device;
+        assert(device.localEvents == 1 && device.sharedEvents == 0);
+        device.failLocal = YES;
         AuditQueue4 *otherQueue = [AuditQueue4 new]; otherQueue.device = queue.device;
         AuditDrawable *otherFrame = discover_drawable(acquire(main, @selector(nextDrawable)));
         [otherQueue signalDrawable:otherFrame];
         MulgQueueEvent *otherEvent = objc_getAssociatedObject(otherQueue, &kQueueEventKey);
         assert(otherEvent->_probeQueue != event->_probeQueue && stalled.count == 4);
+        assert(device.localEvents == 2 && device.sharedEvents == 1 && otherQueue.signals == 1);
         stallProbes = NO;
         for (AuditBuffer *probe in stalled) {
             probe.status = MTLCommandBufferStatusError;
@@ -624,7 +632,42 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert(submission_deadline(phase, late, minimum, config) == late);
         [direct presentAfterMinimumDuration:1.0 / 60];
         assert(direct.lastDuration == minimum);
-        config.vsyncDisabled = 0;
+        // CPU pacing also owns targets equal to and above the refresh rate.
+        config.variableRefresh = 0;
+        for (int hz = 60; hz <= 120; hz += 60) {
+            config.refreshPeriod = 1.0 / hz; config.refreshesPerFrame = hz / 120.0;
+            mulg_graphics_configure(config);
+            [direct presentAfterMinimumDuration:1.0 / 60];
+            assert(direct.lastDuration == 0);
+            [direct presentAfterMinimumDuration:minimum];
+            assert(direct.lastDuration == minimum);
+            AuditBuffer *paced = [AuditBuffer new];
+            AuditDrawable *target = discover_drawable(acquire(main, @selector(nextDrawable)));
+            [paced presentDrawable:target afterMinimumDuration:1.0 / 60];
+            [paced commit];
+            [target presentAfterMinimumDuration:paced.value];
+            assert(target.lastDuration == 0);
+        }
+        // FrameLimiter returns zero at 120 FPS on a fixed 120 Hz display.
+        config.vsyncDisabled = 0; config.refreshesPerFrame = 0;
+        mulg_graphics_configure(config);
+        [direct presentAfterMinimumDuration:1.0 / 60];
+        assert(direct.lastDuration == minimum / 2);
+        [direct presentAfterMinimumDuration:minimum];
+        assert(direct.lastDuration == minimum);
+        assert(scheduled_minimum(secondary, 1.0 / 60, YES) == minimum);
+        AuditBuffer *native = [AuditBuffer new];
+        [native presentDrawable:direct afterMinimumDuration:1.0 / 60];
+        [direct presentAfterMinimumDuration:native.value];
+        assert(direct.lastDuration == minimum / 2);
+        // At an integer divisor the fixed-rate pacer still needs its margin.
+        config.refreshPeriod = 1.0 / 240; config.refreshesPerFrame = 2;
+        mulg_graphics_configure(config);
+        [direct presentAfterMinimumDuration:1.0 / 60];
+        assert(fabs(direct.lastDuration - 1.5 / 240) < 1e-9);
+        [direct presentAfterMinimumDuration:minimum];
+        assert(direct.lastDuration == minimum);
+        config.refreshesPerFrame = 1.5; config.refreshPeriod = 1.0 / 180;
         mulg_graphics_set_unlocked_frame_duration(0);
         config.variableRefresh = 0;
         mulg_graphics_configure(config);
@@ -638,14 +681,31 @@ int main(int argc, char **argv) { @autoreleasepool {
         void (^feed)(double) = ^(double elapsed) {
             shown += elapsed;
             AuditDrawable *frame = acquire(main, @selector(nextDrawable));
-            MulgFrameTiming *sample = watch_frame(frame, config, ^{ return 0.0; });
-            observe_frame(sample, shown - 0.015, shown);
+            MulgFrameTiming *sample = watch_frame(frame, config, nil);
+            observe_frame(sample, shown - 0.015, shown, 0);
         };
         for (int i = 0; i < 16; i++) feed(1.0 / 30);
         assert(appliedDelay > 0 && appliedDelay <= 1.0 / 120);
         feed(0.1); assert(appliedDelay == 0);
         for (int i = 0; i < 8; i++) { feed(1.0 / 30); assert(appliedDelay == 0); }
         feed(1.0 / 30); assert(appliedDelay > 0);
+        // Compositor slack alone must not delay a GPU-bound frame. Feed both
+        // callback orders, then verify the controller can learn again.
+        for (int presentationFirst = 0; presentationFirst <= 1; presentationFirst++) {
+            AuditDrawable *busy = acquire(main, @selector(nextDrawable));
+            AuditBuffer *work = [AuditBuffer new];
+            MulgFrameTiming *timing = watch_frame(busy, config, (id)work);
+            shown += 1.0 / 30;
+            busy.presentedTime = shown;
+            MTLDrawablePresentedHandler present = busy.handlers.firstObject;
+            if (presentationFirst) present((id)busy);
+            work.GPUEndTime = shown - 0.015;
+            work.GPUStartTime = work.GPUEndTime - 0.032;
+            observe_buffer(timing, (id)work, 0);
+            if (!presentationFirst) present((id)busy);
+            assert(appliedDelay == 0);
+            feed(1.0 / 30); assert(appliedDelay > 0);
+        }
         AuditDrawable *stale = acquire(main, @selector(nextDrawable));
         mark_jit_frame(stale, stale);
         int before = frameStarts;
@@ -658,20 +718,19 @@ int main(int argc, char **argv) { @autoreleasepool {
         config.justInTimeFrameStart = 1; config.refreshesPerFrame = 2; config.refreshPeriod = 1.0 / 60;
         mulg_graphics_configure(config);
         AuditDrawable *frame = acquire(main, @selector(nextDrawable));
-        __block double done = 0;
-        MulgFrameTiming *sample = watch_frame(frame, config, ^{ return done; });
-        [frame present]; done = frame.presentedTime - 0.01;
+        MulgFrameTiming *sample = watch_frame(frame, config, (id)buffer);
+        [frame present]; buffer.GPUEndTime = frame.presentedTime - 0.01;
         assert(appliedDelay == 0 && frame.handlers.count == 0);
-        observe_frame(sample, done, 0); assert(appliedDelay > 0);
+        observe_buffer(sample, (id)buffer, 0); assert(appliedDelay > 0);
         double previous = appliedDelay;
-        observe_frame(sample, done, frame.presentedTime); assert(appliedDelay == previous);
+        observe_buffer(sample, (id)buffer, frame.presentedTime); assert(appliedDelay == previous);
         AuditDrawable *late = acquire(main, @selector(nextDrawable));
-        sample = watch_frame(late, config, ^{ return 0.0; });
-        [late present]; observe_frame(sample, late.presentedTime + 0.1, 0);
+        sample = watch_frame(late, config, nil);
+        [late present]; observe_frame(sample, late.presentedTime + 0.1, 0, 0);
         assert(appliedDelay == previous);
         AuditDrawable *early = acquire(main, @selector(nextDrawable));
-        sample = watch_frame(early, config, ^{ return 0.0; });
-        observe_frame(sample, CACurrentMediaTime() - 0.01, 0); [early present];
+        sample = watch_frame(early, config, nil);
+        observe_frame(sample, CACurrentMediaTime() - 0.01, 0, 0); [early present];
         assert(appliedDelay > previous);
         puts("PASS: either callback order converges once; delayed GPU probes are rejected");
     } else abort();
