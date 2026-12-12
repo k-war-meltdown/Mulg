@@ -672,7 +672,7 @@ struct GraphicsView: View {
             } header: {
                 Text("Render resolution")
             } footer: {
-                Text("Resizing keeps the proportions of the selected resolution. Choose Resizable and Free to change the window shape. Automatic uses the window’s own pixels. Full screen adds black bars when the shape differs. The game’s internal 3D resolution can differ from the output size.")
+                Text("Resizing keeps the proportions of the selected resolution. For free resizing, choose Resizable and Free and turn off any keymap aspect lock. Automatic uses the window’s own pixels. Full screen adds black bars when the shape differs. The game’s internal 3D resolution can differ from the output size.")
             }
             Section("Window") {
                 if settings.settings.resolution == 6 {
