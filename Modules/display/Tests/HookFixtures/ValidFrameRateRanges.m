@@ -4,7 +4,8 @@
 #import <MulgDisplayHooks.h>
 #include <assert.h>
 
-BOOL mulg_engine_display_link_callback(BOOL drivesFrames, void (^callback)(void)) {
+BOOL mulg_engine_is_game_caller(const void *caller) { return NO; }
+BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, double interval, void (^callback)(void)) {
     callback();
     return drivesFrames;
 }

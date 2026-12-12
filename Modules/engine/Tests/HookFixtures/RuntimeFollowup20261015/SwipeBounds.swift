@@ -5,7 +5,12 @@ public struct ScreenMetrics {
     func contains(_ point: CGPoint) -> Bool { point.x >= 0 && point.y >= 0 && point.x <= width && point.y <= height }
 }
 enum TouchPhase { case began, moved, ended }
-@MainActor protocol TouchInjecting { func touch(_ id: inout Int?, at: CGPoint, phase: TouchPhase); func cancel(_ id: inout Int?, at: CGPoint) }
+@MainActor protocol TouchInjecting {
+    func touch(_ id: inout Int?, at: CGPoint, phase: TouchPhase)
+    func cancel(_ id: inout Int?, at: CGPoint)
+    func hasDeliveredBegin(_ id: Int) -> Bool
+    func waitForBegin(_ id: Int, timeout: Duration) async -> Bool
+}
 @MainActor final class Recorder: TouchInjecting {
     var points: [CGPoint] = [], began = 0
     func touch(_ id: inout Int?, at point: CGPoint, phase: TouchPhase) {
@@ -14,6 +19,8 @@ enum TouchPhase { case began, moved, ended }
         if phase == .ended { id = nil }
     }
     func cancel(_ id: inout Int?, at point: CGPoint) { id = nil }
+    func hasDeliveredBegin(_ id: Int) -> Bool { id > 0 && id <= began }
+    func waitForBegin(_ id: Int, timeout: Duration) async -> Bool { hasDeliveredBegin(id) }
 }
 // __PRODUCTION__
 Task { @MainActor in

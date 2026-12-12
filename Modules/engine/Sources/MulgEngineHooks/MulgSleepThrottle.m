@@ -12,6 +12,7 @@
 #import "MulgEngineHooks.h"
 
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -131,10 +132,39 @@ void mulg_engine_set_frame_start_delay(double seconds) {
     atomic_store(&mulg_frame_start_delay, seconds > 0 ? (useconds_t)(seconds * 1e6) : 0);
 }
 
-static void mulg_wait_frame_start(void) {
+static useconds_t remaining_frame_delay(useconds_t delay, double elapsed, double interval) {
+    if (!delay || !(interval > 0) || !isfinite(interval) || !isfinite(elapsed) || elapsed < 0) return delay;
+    // The GPU controller budgets at most a quarter of the average frame.
+    // On a short refresh use the same bound for the actual display window.
+    // Late delivery has already spent some (or all) of this frame's wait.
+    double remaining = fmin(delay, interval * 250000.0) - elapsed * 1000000.0;
+    return remaining > 0 ? (useconds_t)remaining : 0;
+}
+
+// Timer coalescing can turn a 2 ms sleep into 2.5 ms. Learn only the
+// repeatable fraction on this thread. Discard stalls and forget after a
+// pause. Never request more than the GPU budget or spin to fill a gap.
+static __thread double frame_sleep_overrun;
+static __thread uint64_t last_frame_wake;
+
+static void mulg_wait_frame_start(double elapsed, double interval) {
     useconds_t delay = atomic_load_explicit(&mulg_frame_start_delay, memory_order_relaxed);
-    if (delay > 0) {
-        mulg_sleep_microseconds(delay);
+    if (!delay) {
+        frame_sleep_overrun = 0;
+        return;
+    }
+    delay = remaining_frame_delay(delay, elapsed, interval);
+    if (!delay) return;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (start - last_frame_wake > 500000000ULL) frame_sleep_overrun = 0;
+    useconds_t request = (useconds_t)ceil(delay / (1 + frame_sleep_overrun));
+    if (mulg_sleep_microseconds(request) != 0) return;
+    last_frame_wake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // At very short durations fixed wake-up costs dominate the measurement.
+    if (request < 250) return;
+    double overrun = (last_frame_wake - start) / (request * 1000.0) - 1;
+    if (overrun >= 0 && overrun <= 0.5) {
+        frame_sleep_overrun += (fmin(overrun, 0.25) - frame_sleep_overrun) / 4;
     }
 }
 
@@ -159,7 +189,7 @@ void mulg_engine_frame_presented_in_context(id context) {
         if (!active && atomic_exchange_explicit(&owner->_waitClaimed, 1, memory_order_acq_rel) != 0) return;
     }
     if (!active && !mulg_in_display_link) {
-        mulg_wait_frame_start();
+        mulg_wait_frame_start(0, 0);
     }
 }
 
@@ -211,9 +241,14 @@ static void mulg_deliver_frame_input(void) {
 }
 
 BOOL mulg_engine_display_link_callback(BOOL drivesFrames, void (NS_NOESCAPE ^callback)(void)) {
+    return mulg_engine_display_link_callback_timed(drivesFrames, 0, 0, callback);
+}
+
+BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, double intervalSeconds,
+                                            void (NS_NOESCAPE ^callback)(void)) {
     BOOL ownsWait = drivesFrames && !mulg_in_display_link && !mulg_in_frame_handler;
     if (ownsWait) {
-        mulg_wait_frame_start();
+        mulg_wait_frame_start(elapsed, intervalSeconds);
     }
     // Only here, never inside a present: the handler injects touches, which must not reach the
     // game in the middle of its own rendering code.

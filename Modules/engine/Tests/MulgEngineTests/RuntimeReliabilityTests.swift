@@ -125,6 +125,19 @@ struct HookInstallationTests {
 
 @Suite("Unreal path boundaries", .serialized)
 struct UnrealPathBoundaryTests {
+    @Test func pathScanPreservesEmptyAndMultibyteComponents() {
+        mulg_engine_configure_game_path_roots(["/Étage", "/Étage/Assets", "/Études", "/Data"], false)
+        defer { mulg_engine_configure_unreal_paths(nil) }
+        func repaired(_ path: String) -> String {
+            path.withCString { String(cString: mulg_engine_fix_path($0)) }
+        }
+        for unchanged in ["", "/", "cache/", "/Data/Documents/", "/Étage/Assets/World/", "/Data/tmp/Étage-old/file"] {
+            #expect(repaired(unchanged) == unchanged)
+        }
+        #expect(repaired("/Étage/Assets/Documents/Études/Library/Caches/Data/file") == "/Data/file")
+        #expect(repaired("/Data/Documents///Étage/Assets/étée") == "/Étage/Assets/étée")
+    }
+
     @Test func singleSlashJoinsUseConfiguredRootsForAnyNewInstallation() {
         for volume in ["Games", "Fresh Install Drive"] {
             let root = "/Volumes/\(volume)/Support/example.newgame/Data"

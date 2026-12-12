@@ -107,6 +107,10 @@ void mulg_engine_frame_presented_in_context(id _Nullable context);
 /// Called by `display` around a display-link callback. `drivesFrames` (whether the link presented
 /// a frame last time) waits the delay first. Returns whether a frame was presented in `callback`.
 BOOL mulg_engine_display_link_callback(BOOL drivesFrames, void (NS_NOESCAPE ^callback)(void));
+/// A display link with a known refresh window credits time already spent waiting for delivery.
+/// Both timing values are in seconds. A zero interval keeps the untimed callback behavior.
+BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, double interval,
+                                            void (NS_NOESCAPE ^callback)(void));
 
 /// Main thread. Runs `handler` on the main thread just before each display-link frame starts,
 /// after any just-in-time wait, so input collected up to that moment reaches the frame. Several
