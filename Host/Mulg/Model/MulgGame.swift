@@ -195,8 +195,15 @@ class MulgGame: BaseApp {
                 settings.decode()
                 let reservation = GameRuntime.supportsModularSettings(atURL: executable) ? try launchLease?.reserveLaunch() : nil
                 let launchSettings = store.load(bundleIdentifier: info.bundleIdentifier).settings
-                var environment = Self.launchEnvironment(settings: launchSettings,
-                    minimalRecovery: LaunchEnvironment.needsMinimalRecovery(marker: store.paths.safeModeMarker(for: info.bundleIdentifier), settings: launchSettings))
+                let recovery = LaunchEnvironment.needsMinimalRecovery(
+                    marker: store.paths.safeModeMarker(for: bundleIdentifier), settings: launchSettings)
+                do {
+                    try SilverPalaceResolution.prepare(root: dataRoot, settings: launchSettings, recovery: recovery)
+                } catch {
+                    // A read-only config must not prevent a normal launch.
+                    Log.shared.error(error)
+                }
+                var environment = Self.launchEnvironment(settings: launchSettings, minimalRecovery: recovery)
                 environment[GameSessionLease.launchTokenEnvironmentKey] = reservation?.token
                 defer { withExtendedLifetime(reservation) {} }
                 if reservation != nil { launchLease = nil } // Token-bearing runtime takes the session lease.
