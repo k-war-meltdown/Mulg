@@ -38,6 +38,7 @@ struct RenderDiagnosticCostTests {
             try run(binary.path, ["lookup"])
             try run(binary.path, ["order"])
             try run(binary.path, ["reuse"])
+            try run(binary.path, ["jit"])
             try run(binary.path, ["driver"])
             try run(binary.path, ["timing"])
         } else {
