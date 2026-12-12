@@ -67,17 +67,19 @@ struct MulgGameView: View {
                                      set: { try? GameActions().setForcesRenderResolution($0, for: bundleIdentifier) })) {
                     Label("Force selected resolution", systemImage: "arrow.up.left.and.arrow.down.right")
                 }
-                Button("Use automatic scaling for stuck dialogs", systemImage: "rectangle.expand.vertical") {
+                .disabled(GameActions().usesMenuCompatibility(bundleIdentifier))
+                Toggle(isOn: Binding(get: { GameActions().usesMenuCompatibility(bundleIdentifier) }, set: { enabled in
                     do {
-                        try GameActions().useAutomaticScalingForDialogs(bundleIdentifier)
-                        viewModel.app.settings.decode()
+                        try GameActions().setMenuCompatibility(enabled, for: bundleIdentifier)
                         viewModel.objectWillChange.send()
                     } catch {
                         scalingError = String(describing: error)
                     }
+                })) {
+                    Label("Menu compatibility", systemImage: "display")
                 }
                 .disabled(viewModel.app.isStarting || GameWatcher.isRunning(bundleIdentifier))
-                .help("Try this if a Terms or Privacy dialog stays open after you click Agree. Applies on next launch.")
+                .help("Use automatic scaling if menus or agreement dialogs stop responding. Applies on next launch.")
                 // The game either sees the iPad Pro (M5) CPU, or the Mac's cores and sizes its threads for all of them.
                 Picker(selection: Binding(get: { GameActions().usesEveryMacCore(bundleIdentifier) },
                                           set: { try? GameActions().setUsesEveryMacCore($0, for: bundleIdentifier) })) {

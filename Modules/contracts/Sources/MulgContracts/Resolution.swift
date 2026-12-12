@@ -130,6 +130,21 @@ public enum ResolutionCalculator {
 }
 
 extension GameSettings {
+    /// Keep a preset's shape even when the game chooses the render size.
+    public var resolutionProportions: (width: Int, height: Int)? {
+        switch ResolutionMode(setting: resolution) {
+        case .p1080, .p1440, .p2160:
+            return AspectRatioChoice(setting: aspectRatio).ratio
+        case .custom:
+            guard (1...16384).contains(windowWidth), (1...16384).contains(windowHeight) else { return nil }
+            return (windowWidth, windowHeight)
+        case .matchDevice, .native4K, .native5K, .display:
+            return fixedRenderSize
+        case .off, .auto, .resizable:
+            return nil
+        }
+    }
+
     /// The exact render size in pixels of the fixed resolutions (iPad screen, 4K, 5K, this display).
     /// The game window keeps this shape, so the game always renders exactly this many pixels.
     public var fixedRenderSize: (width: Int, height: Int)? {
@@ -166,6 +181,8 @@ extension GameSettings {
     /// The pixel height the render surface is held at, or nil when the window decides. A custom resolution
     /// renders its height times the render scale (the custom size is in points, as the window is).
     public var targetRenderHeight: Int? {
+        // The preset still owns window proportions and refresh policy.
+        if mulg.graphics.menuCompatibility { return nil }
         // At 1x the pixel height follows the actual view bounds, including after a resize.
         // A saved launch height would instead change the scale when the window changes size.
         if !mulg.display.retina { return nil }

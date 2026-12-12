@@ -170,37 +170,12 @@ public struct GameActions: Sendable {
         try edit(bundleIdentifier) { $0.mulg.graphics.forceRenderResolution = forced }
     }
 
-    /// Some games draw a responsive button but fail to advance a startup dialog
-    /// under forced rendering. Switch both display and renderer in one settings write.
-    public func useAutomaticScalingForDialogs(_ bundleIdentifier: String) throws {
-        try edit(bundleIdentifier) { settings in
-            let shape: (width: Int, height: Int)?
-            switch ResolutionMode(setting: settings.resolution) {
-            case .p1080, .p1440, .p2160:
-                shape = AspectRatioChoice(setting: settings.aspectRatio).ratio
-            case .custom:
-                shape = (settings.windowWidth, settings.windowHeight)
-            case .matchDevice, .native4K, .native5K, .display:
-                shape = settings.fixedRenderSize
-            case .off, .auto, .resizable:
-                shape = nil // Preserve existing free or locked window proportions.
-            }
-            if let (width, height) = shape, width > 0, height > 0 {
-                var a = width, b = height
-                while b != 0 { (a, b) = (b, a % b) }
-                let ratio = (width / a, height / a)
-                switch ratio {
-                case (4, 3): settings.resizableAspectRatioType = 2
-                case (16, 9): settings.resizableAspectRatioType = 3
-                case (8, 5): settings.resizableAspectRatioType = 4
-                default: settings.resizableAspectRatioType = 1
-                }
-                (settings.resizableAspectRatioWidth, settings.resizableAspectRatioHeight) =
-                    ratio == (8, 5) ? (16, 10) : ratio
-            }
-            settings.resolution = ResolutionMode.auto.rawValue
-            settings.mulg.graphics.forceRenderResolution = false
-        }
+    public func usesMenuCompatibility(_ bundleIdentifier: String) -> Bool {
+        SettingsStore(paths: paths).load(bundleIdentifier: bundleIdentifier).settings.mulg.graphics.menuCompatibility
+    }
+
+    public func setMenuCompatibility(_ enabled: Bool, for bundleIdentifier: String) throws {
+        try edit(bundleIdentifier) { $0.mulg.graphics.menuCompatibility = enabled }
     }
 
     public func usesNativeSceneResolution(_ bundleIdentifier: String) -> Bool {

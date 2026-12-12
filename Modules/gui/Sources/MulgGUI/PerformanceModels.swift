@@ -127,6 +127,7 @@ public enum RestartSettings {
             option(String(localized: "Environment variables", bundle: .module), \.mulg.engine.environment),
             option("Report all available Mac CPU cores", \.mulg.identity.matchDeviceCPU),
             option("Maximize parallel shader compilation", \.mulg.engine.maximizeShaderCompilation),
+            option("Menu compatibility", \.mulg.graphics.menuCompatibility),
             option("Audio output format", \.mulg.engine.audioOutput),
             option("Automatic recovery", \.mulg.engine.automaticRecovery)
         ]
