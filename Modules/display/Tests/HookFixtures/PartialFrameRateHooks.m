@@ -8,6 +8,7 @@
 
 @interface FixtureLink : NSObject
 @property(nonatomic) CFTimeInterval timestamp;
+@property(nonatomic) CFTimeInterval targetTimestamp;
 @property(nonatomic) CAFrameRateRange preferredFrameRateRange;
 @property(nonatomic) NSInteger preferredFramesPerSecond;
 + (instancetype)displayLinkWithTarget:(id)target selector:(SEL)selector;
@@ -31,7 +32,7 @@ MulgSwizzleResult mulg_swizzle_checked_owned(const char *owner, Class cls, SEL s
     class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
     return MulgSwizzleResultReplaced;
 }
-BOOL mulg_engine_display_link_callback(BOOL drivesFrames, void (^callback)(void)) { callback(); return drivesFrames; }
+BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, double interval, void (^callback)(void)) { callback(); return drivesFrames; }
 BOOL mulg_engine_is_game_caller(const void *caller) { return NO; }
 MulgDisplayConfig mulg_display_current_config(void) { return (MulgDisplayConfig){0}; }
 CAFrameRateRange mulg_display_apply_rules(CAFrameRateRange range, MulgDisplayConfig config) { return range; }

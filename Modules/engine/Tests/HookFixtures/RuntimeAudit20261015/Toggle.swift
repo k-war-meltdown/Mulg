@@ -14,6 +14,12 @@ enum TouchPhase { case began, moved, ended }
     var hudAvailable = true, toggles = true, held = false, liveResizing = false, resizeSettling = false
     var tapDuration: Double?, tapKeyDown = false, touchID: Int?, tapTask: Task<Void, Never>?
     var point = CGPoint.zero
+    var viewWaitTask: Task<Void, Never>?
+    func contact(_ phase: TouchPhase) { injector.touch(&touchID, at: point, phase: phase) }
+    // A toggle must never enter the tap or delayed camera-finger paths.
+    func beginAfterNewViewFinger(_ start: (Button) -> Void) { fatalError("unexpected deferred press") }
+    func startTap() { fatalError("unexpected tap") }
+    func endAfterDelivery() { fatalError("unexpected delayed release") }
     func invalidate() { touchID = nil; held = false }
     // __PRODUCTION__
 }

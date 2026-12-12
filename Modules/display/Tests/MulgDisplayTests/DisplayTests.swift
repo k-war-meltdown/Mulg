@@ -369,6 +369,7 @@ struct MetalKitRateLifetimeTests {
             // The iOS factory and legacy FPS setter are unavailable on macOS.
             @interface FixtureLink : NSObject
             @property(nonatomic) CFTimeInterval timestamp;
+            @property(nonatomic) CFTimeInterval targetTimestamp;
             @property(nonatomic) CAFrameRateRange preferredFrameRateRange;
             @property(nonatomic) NSInteger preferredFramesPerSecond;
             @property(nonatomic, strong) id target;
