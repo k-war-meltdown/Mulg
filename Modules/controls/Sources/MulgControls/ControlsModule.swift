@@ -117,6 +117,7 @@ public final class ControlsModule: GameModule {
     private var liveResizing = false
     private var closing = false
     private var unityKeyboardReady = false
+    private var isolateGameMouse = false
     private var tftVirtualMouse = false
     #if canImport(UIKit) && !os(watchOS)
     private var tftMouseBridge: TFTMouseBridge?
@@ -334,7 +335,10 @@ public final class ControlsModule: GameModule {
             virtualController = VirtualController(bindings: bindings, stickCurve: controls.mouseToStick)
         }
 
-        let compat = mulg_controls_install_compat_hooks(settings.disableBuiltinMouse && mulg_touch_is_available(),
+        let directTouch = settings.keymapping && context.bridge != nil && mulg_touch_is_available()
+            && FakeMouseAction.usesGameContact(bundleIdentifier: context.bundleIdentifier, playMode: controls.playMode)
+        isolateGameMouse = directTouch && mulg_controls_isolate_game_mouse_notifications()
+        let compat = mulg_controls_install_compat_hooks(isolateGameMouse || (settings.disableBuiltinMouse && mulg_touch_is_available()),
                                                         settings.limitMotionUpdateFrequency)
         if settings.keymapping && controls.playMode == .touch && mulg_touch_is_available() {
             if mulg_controls_install_touch_isolation() > 0 {
@@ -393,7 +397,7 @@ public final class ControlsModule: GameModule {
             }
         }
         self.injector = injector
-        if touchAvailable && settings.disableBuiltinMouse {
+        if touchAvailable && settings.disableBuiltinMouse && !isolateGameMouse {
             simulateMouseDisconnect()
         }
         guard settings.keymapping, let bridge = context.bridge else {
@@ -436,9 +440,10 @@ public final class ControlsModule: GameModule {
             injector?.screenBounds.size ?? .zero
         }
         self.environment = environment
-        let fakeMouse = FakeMouseAction(injector: injector)
         var routingSettings = settings
         if !touchAvailable { routingSettings.mulg.controls.playMode = .virtualController }
+        let fakeMouse = FakeMouseAction(injector: injector, bundleIdentifier: context.bundleIdentifier,
+            playMode: routingSettings.mulg.controls.playMode, beginGameContact: injector.beginGameCursorContact)
         let router = InputRouter(settings: routingSettings, dispatcher: dispatcher, hotkeys: context.hotkeys,
                                  events: context.events, environment: environment, fakeMouse: fakeMouse,
                                  menuKeys: AdaptiveControlPlan.resolve(keymap, bundleIdentifier: context.bundleIdentifier,

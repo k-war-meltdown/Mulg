@@ -53,6 +53,7 @@ static IMP previous_mouse_mice;
 static IMP previous_keyboard_coalesced;
 static BOOL hide_mice_policy;
 static _Atomic(BOOL) isolate_touch_gameplay;
+static _Atomic(uint64_t) mouse_connect_observers, mouse_connect_filtered;
 static IMP previous_motion_init;
 static IMP previous_unity_keyboard_initialize;
 
@@ -80,6 +81,28 @@ static id mulg_keyboard_coalesced(id cls, SEL _cmd) {
 }
 
 void mulg_controls_set_touch_isolation(BOOL enabled) { isolate_touch_gameplay = enabled; }
+
+// Silver Palace installs the same mouse callbacks from GCMouse.current and from
+// the connection notification's object. The latter outlives the notification,
+// so keep the two paths consistent for the entire touch-mapped session.
+BOOL mulg_controls_isolate_game_mouse_notifications(void) {
+    return mulg_engine_set_game_notification_transform(^MulgNotificationHandler(NSString *name, MulgNotificationHandler handler) {
+        BOOL connects = [name isEqual:GCMouseDidConnectNotification];
+        if (!connects && ![name isEqual:GCMouseDidDisconnectNotification]) return handler;
+        if (connects) atomic_fetch_add(&mouse_connect_observers, 1);
+        // Keep the original callback and its captures alive until token removal.
+        // The engine applies this transform only to game-owned blocks.
+        return ^(NSNotification *note) {
+            if (![note.name isEqual:name]) { handler(note); return; }
+            if (connects) atomic_fetch_add(&mouse_connect_filtered, 1);
+        };
+    });
+}
+
+NSDictionary *mulg_controls_mouse_isolation_report(void) {
+    return @{@"gameConnectObservers": @(atomic_load(&mouse_connect_observers)),
+             @"filteredConnections": @(atomic_load(&mouse_connect_filtered))};
+}
 
 int mulg_controls_install_mouse_device_hooks(void) {
     Class mouse = objc_getClass("GCMouse");
@@ -171,6 +194,8 @@ int mulg_controls_install_unity_keyboard_fix(void) {
 int mulg_controls_install_mouse_device_hooks(void) { return 0; }
 int mulg_controls_install_touch_isolation(void) { return 0; }
 void mulg_controls_set_touch_isolation(BOOL enabled) {}
+BOOL mulg_controls_isolate_game_mouse_notifications(void) { return NO; }
+NSDictionary *mulg_controls_mouse_isolation_report(void) { return @{}; }
 
 int mulg_controls_install_compat_hooks(BOOL hideMice, BOOL limitMotionRate) {
     return 0;

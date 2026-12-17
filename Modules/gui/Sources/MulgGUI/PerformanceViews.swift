@@ -46,6 +46,7 @@ public struct PerformanceTab: View {
     @State private var warnings: [OnlineWarning.Feature] = []
     @State private var running = false
     @State private var runningStates: [String: String]?
+    @State private var lastViewport: String?
 
     private var graphicsUnavailable: String? {
         ModuleRow.unavailabilityReason(.graphics, settings: settings, runningStates: runningStates)
@@ -91,10 +92,14 @@ public struct PerformanceTab: View {
         // The banner is for a running game; a game that opens starts from the settings as they are.
         .task(id: settings.bundleIdentifier) {
             let game = settings.bundleIdentifier
+            lastViewport = nil
+            let folder = ContainerPaths.current().diagnosticsDirectory(for: game)
+            if game == SilverPalaceResolution.identifier { readViewport(folder) }
             for await states in GameWatcher.runStateUpdates() {
                 let now = states[game] != nil
                 guard now != running || (now && runningStates == nil) else { continue }
                 running = now
+                if game == SilverPalaceResolution.identifier { readViewport(folder) }
                 if running { readRunningStates(ContainerPaths.current().diagnosticsDirectory(for: game)) }
                 else { runningStates = nil }
             }
@@ -108,7 +113,14 @@ public struct PerformanceTab: View {
             // The game writes several reports here; only startup.json holds the module states.
             let startup = folder.appendingPathComponent("startup.json")
             var stamp = Self.fileStamp(startup)
+            let controls = folder.appendingPathComponent("controls.json")
+            var viewportStamp = Self.fileStamp(controls)
             for await _ in writes {
+                if settings.bundleIdentifier == SilverPalaceResolution.identifier,
+                   let changed = Self.fileStamp(controls), changed != viewportStamp {
+                    viewportStamp = changed
+                    readViewport(folder)
+                }
                 let current = Self.fileStamp(startup)
                 guard current != stamp else { continue }
                 stamp = current
@@ -219,6 +231,10 @@ public struct PerformanceTab: View {
                         OptionLabel("Menu compatibility", .restart, key: "mulg.graphics.menuCompatibility", owner: .graphics)
                     }
                     .help("Use automatic scaling throughout the game if buttons respond but menus stay open. Keeps the preset’s window shape and suspends forced rendering until switched off.")
+                    if settings.bundleIdentifier == SilverPalaceResolution.identifier, let lastViewport {
+                        LabeledContent("Last reported viewport", value: lastViewport)
+                            .help("Output size in pixels. The game may render its 3D scene at a lower resolution.")
+                    }
                     if SilverPalaceResolution.usesEnginePreset(settings) {
                         Toggle(isOn: $settings.mulg.graphics.forceRenderResolution) {
                             OptionLabel("Request 4K from Unreal", .restart, key: "mulg.graphics.forceRenderResolution", owner: .graphics)
@@ -321,6 +337,19 @@ public struct PerformanceTab: View {
                 .disabled(!settings.mulg.display.thermalGuard)
             }
             .disabled(displayUnavailable != nil)
+    }
+
+    private func readViewport(_ folder: URL) {
+        struct Report: Decodable {
+            struct Viewport: Decodable { let renderWidth: Double, renderHeight: Double, pending: Bool }
+            let viewportMapping: Viewport
+        }
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("controls.json")),
+              let viewport = try? JSONDecoder().decode(Report.self, from: data).viewportMapping,
+              !viewport.pending, (1...32768).contains(viewport.renderWidth),
+              (1...32768).contains(viewport.renderHeight) else { return }
+        let size = "\(Int(viewport.renderWidth)) × \(Int(viewport.renderHeight))"
+        if lastViewport != size { lastViewport = size }
     }
 
     /// Identity, size and modification time; an atomic rewrite changes the identity.
