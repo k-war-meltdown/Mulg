@@ -136,6 +136,9 @@ NSDictionary *mulg_controls_game_touch_report(void);
 /// Hide direct game device enumeration during touchscreen gameplay; wrapper/native UI retain access.
 int mulg_controls_install_touch_isolation(void);
 void mulg_controls_set_touch_isolation(BOOL enabled);
+/// Keep physical mouse connections out of the game's block observers for direct touch input.
+BOOL mulg_controls_isolate_game_mouse_notifications(void);
+NSDictionary *mulg_controls_mouse_isolation_report(void);
 
 /// Catches exceptions from Unity's KeyboardDelegate.Initialize
 /// (`ignoreUnityKeyboardInitializationError`). Returns 1 when installed.

@@ -2,6 +2,7 @@
 import Foundation
 import Testing
 import MulgContracts
+import MulgLibrary
 @testable import MulgGUI
 
 @MainActor
@@ -78,6 +79,33 @@ struct DesktopGameDefaultsTests {
         #expect((mulg["controls"] as? [String:Any])?["futureFlag"] as? Bool == true)
         #expect(tree["sensitivity"] as? Int == 77)
     }
+    @Test func silverPalaceInstallAndReinstallEnableMenuCompatibility() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = ContainerPaths(home: home)
+        let actions = GameActions(paths: paths)
+        let store = SettingsStore(paths: paths)
+        let id = "com.elementagames.silverpalace.apple"
+        try actions.applyPerformanceDefaults(for: id)
+        #expect(store.load(bundleIdentifier: id).settings.mulg.graphics.menuCompatibility)
+        try actions.edit(id) { $0.mulg.graphics.menuCompatibility = false }
+        #expect(!store.load(bundleIdentifier: id).settings.mulg.graphics.menuCompatibility)
+        try FileManager.default.removeItem(at: paths.settingsFile(for: id))
+        try actions.applyPerformanceDefaults(for: id)
+        #expect(store.load(bundleIdentifier: id).settings.mulg.graphics.menuCompatibility)
+        let suite = "test.silver." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try DesktopGameDefaults.migrate(paths: paths, defaults: defaults)
+        let saved = store.load(bundleIdentifier: id).settings
+        #expect(SilverPalaceResolution.usesEnginePreset(saved))
+        #expect(saved.mulg.graphics.forceRenderResolution && !saved.mulg.graphics.metalFX.enabled)
+        #expect(saved.fixedRenderSize?.width == 3840 && saved.fixedRenderSize?.height == 2160)
+        #expect(saved.targetRenderHeight == nil)
+        try actions.applyPerformanceDefaults(for: "test.other")
+        #expect(!store.load(bundleIdentifier: "test.other").settings.mulg.graphics.menuCompatibility)
+    }
+
     @Test func futureInstallReceivesTheSamePolicy() throws {
         let home=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:home)}

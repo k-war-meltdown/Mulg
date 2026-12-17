@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import MulgContracts
+import MulgLibrary
 
 /// Applies the desktop/120 FPS install defaults and migrates earlier choices once per game.
 public enum DesktopGameDefaults {
@@ -44,6 +45,15 @@ public enum DesktopGameDefaults {
             return Thread.isMainThread ? capture() : DispatchQueue.main.sync { capture() }
         }()
         DesktopPerformanceDefaults.apply(to: &settings, desktop: desktop)
+        // The Unreal preset needs native 4K. Let UIKit keep its own input scale.
+        if settings.bundleIdentifier == SilverPalaceResolution.identifier {
+            settings.mulg.graphics.menuCompatibility = true
+            settings.mulg.display.retina = true
+            settings.resolution = ResolutionMode.native4K.rawValue
+            settings.windowWidth = 1920
+            settings.windowHeight = 1080
+            settings.customScaler = 2
+        }
     }
 
     /// Mark each successful settings write separately, so a failed migration retries without
@@ -80,7 +90,9 @@ public enum DesktopGameDefaults {
                     let tree = try PropertyListSerialization.propertyList(from: original, format: nil) as? [String: Any] ?? [:]
                     let desired = try PropertyListSerialization.propertyList(from: SettingsStore.encode(settings), format: nil) as! [String: Any]
                     var edited = tree
-                    for key in settingPaths {
+                    let extra = identifier == SilverPalaceResolution.identifier
+                        ? ["mulg.graphics.menuCompatibility", "mulg.display.retina"] : []
+                    for key in settingPaths + extra {
                         let path = key.split(separator: ".").map(String.init)
                         var value: Any = desired
                         for component in path { value = (value as! [String: Any])[component]! }

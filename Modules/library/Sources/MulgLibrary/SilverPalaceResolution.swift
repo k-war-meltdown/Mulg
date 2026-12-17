@@ -4,7 +4,7 @@ import MulgContracts
 
 /// Let Unreal size its own attachments while UIKit retains the working menu scale.
 public enum SilverPalaceResolution {
-    static let identifier = "com.elementagames.silverpalace.apple"
+    public static let identifier = "com.elementagames.silverpalace.apple"
 
     public static func usesEnginePreset(_ settings: GameSettings) -> Bool {
         settings.bundleIdentifier == identifier && settings.mulg.graphics.menuCompatibility

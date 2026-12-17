@@ -851,10 +851,85 @@ struct NativeInterfaceTests {
 
     final class Environment: InputEnvironment {
         var hidden = false
-        func cursorPoint() -> CGPoint? { CGPoint(x: 100, y: 100) }
+        var point = CGPoint(x: 100, y: 100)
+        func cursorPoint() -> CGPoint? { point }
         func setCursorHidden(_ hidden: Bool) { self.hidden = hidden }
         var isFullscreen: Bool { false }
         func setMenuBarVisible(_ visible: Bool) {}
+    }
+
+    @Test("Silver Palace delivers one complete cursor tap to the game, and leaves overlays to UIKit")
+    func silverPalaceCursorTap() {
+        let environment = Environment(), injector = RecordingInjector(), dispatcher = ActionDispatcher()
+        var settings = GameSettings()
+        settings.bundleIdentifier = "com.elementagames.silverpalace.apple"
+        environment.point = CGPoint(x: 420.25, y: 310.5)
+        var gameHit = true, begins: [CGPoint] = [], finishes: [CGPoint?] = []
+        let mouse = FakeMouseAction(injector: injector, bundleIdentifier: settings.bundleIdentifier, playMode: .touch) { point in
+            guard gameHit else { return nil }
+            begins.append(point)
+            return .init(move: { _ in Issue.record("Unexpected movement"); return false }, finish: { finishes.append($0) })
+        }
+        dispatcher.add(mouse)
+        let router = InputRouter(settings: settings, dispatcher: dispatcher, hotkeys: HotkeyCenter(), events: EventBus(),
+            environment: environment, fakeMouse: mouse, menuKeys: [])
+        router.start()
+        #expect(router.mode == .cursor)
+        #expect(router.mouseButton(0, pressed: true))
+        #expect(router.mouseButton(0, pressed: true))
+        gameHit = false
+        #expect(router.mouseButton(0, pressed: false))
+        #expect(router.mouseButton(0, pressed: false))
+        #expect(begins == [environment.point] && finishes == [environment.point])
+        #expect(!mouse.isPressed && injector.events.isEmpty)
+        #expect(router.mouseButton(0, pressed: true))
+        gameHit = true
+        #expect(router.mouseButton(0, pressed: false))
+        #expect(injector.events.map(\.phase) == [.began, .ended])
+        #expect(begins.count == 1 && finishes.count == 1)
+        #expect(router.mouseButton(0, pressed: true))
+        router.setNativeInterfaceActive(true)
+        #expect(router.mouseButton(0, pressed: false))
+        #expect(finishes == [environment.point, nil] && !mouse.isPressed)
+        #expect(!router.mouseButton(0, pressed: true))
+        #expect(!router.mouseButton(0, pressed: false))
+    }
+
+    @Test("Silver Palace drags keep their contact and cancel once on resize")
+    func silverPalaceCursorDrag() {
+        let injector = RecordingInjector()
+        var moves: [CGPoint] = [], finishes: [CGPoint?] = []
+        let mouse = FakeMouseAction(injector: injector, bundleIdentifier: "com.elementagames.silverpalace.apple",
+                                    playMode: .touch) { _ in
+            .init(move: { moves.append($0); return true }, finish: { finishes.append($0) })
+        }
+        let middle = CGPoint(x: 90, y: 100), end = CGPoint(x: 120, y: 99)
+        mouse.press(at: .zero)
+        mouse.drag(to: middle)
+        mouse.release(at: end)
+        mouse.press(at: middle)
+        mouse.release(at: nil)
+        mouse.press(at: middle)
+        mouse.setLiveResizing(true)
+        mouse.release(at: end)
+        mouse.press(at: end)
+        #expect(moves == [middle] && finishes == [end, nil, nil])
+        #expect(!mouse.isPressed && injector.events.isEmpty)
+    }
+
+    @Test("Other titles and controller modes keep standard cursor injection")
+    func silverPalaceCursorScope() {
+        let id = "com.elementagames.silverpalace.apple"
+        for (bundle, mode) in [("another.game", PlayMode.touch), (id, .hybrid), (id, .virtualController)] {
+            let injector = RecordingInjector()
+            let mouse = FakeMouseAction(injector: injector, bundleIdentifier: bundle, playMode: mode) { _ in
+                Issue.record("Unexpected game contact")
+                return nil
+            }
+            mouse.press(at: .zero)
+            mouse.release()
+            #expect(injector.events.map(\.phase) == [.began, .ended])
+        }
     }
 
     @Test("A native drag keeps down, movement and up; gameplay mappings resume afterwards")
