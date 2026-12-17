@@ -113,6 +113,7 @@ public final class SystemTouchInjector: TouchInjecting {
     }
     private var suspended = false
     private var geometryCancellations = 0
+    private var gameCursorCancellations = 0
     private let beginWaiters = TouchBeginWaiters()
     public init() {
         mulg_touch_prepare()
@@ -136,6 +137,40 @@ public final class SystemTouchInjector: TouchInjecting {
     }
     public var screenMetrics: ScreenMetrics {
         ScreenMetrics(bounds: screenBounds, renderSize: GameViewport.shared.pixelSize)
+    }
+
+    /// Silver Palace's Unreal view filters indirect pointers. Deliver one direct contact to
+    /// its checked touch handler only when the game itself won the hit test.
+    func beginGameCursorContact(at point: CGPoint) -> FakeMouseAction.GameContact? {
+        let viewport = GameViewport.shared
+        guard !suspended, let surface = viewport.captureSurface(), surface.isValid,
+              let view = viewport.view, NSStringFromClass(type(of: view)) == "FIOSView",
+              view.window === surface.window else { return nil }
+        let windowPoint = surface.windowPoint(point)
+        guard windowPoint.x.isFinite, windowPoint.y.isFinite,
+              surface.window.hitTest(windowPoint, with: nil) === view else { return nil }
+        let local = view.convert(windowPoint, from: surface.window)
+        guard view.bounds.contains(local), mulg_controls_game_touch_capable(view),
+              let contact = mulg_controls_game_touch_begin(view, local) else { return nil }
+
+        func localPoint(_ point: CGPoint) -> CGPoint? {
+            guard !suspended, viewport.view === view, view.window === surface.window,
+                  surface.geometryIsCurrent else { return nil }
+            let local = view.convert(surface.windowPoint(point), from: surface.window)
+            return local.x.isFinite && local.y.isFinite ? local : nil
+        }
+        // Unreal treats cancellation as an end. Release outside the view when the original
+        // surface disappears or changes so a resize cannot complete a click.
+        let outside = CGPoint(x: view.bounds.minX - 1, y: view.bounds.minY - 1)
+        return FakeMouseAction.GameContact(move: { point in
+            guard let local = localPoint(point) else { return false }
+            mulg_controls_game_touch_move(contact, local)
+            return true
+        }, finish: { point in
+            let final = point.flatMap(localPoint)
+            if final == nil { self.gameCursorCancellations += 1 }
+            mulg_controls_game_touch_end(contact, final ?? outside)
+        })
     }
 
     public func touch(_ id: inout Int?, at point: CGPoint, phase: TouchPhase) {
@@ -222,6 +257,7 @@ public final class SystemTouchInjector: TouchInjecting {
         var report = mulg_touch_delivery_diagnostics() as? [String: Any] ?? [:]
         report["suspended"] = suspended
         report["geometryCancellations"] = geometryCancellations
+        if gameCursorCancellations > 0 { report["gameCursorCancellations"] = gameCursorCancellations }
         report["coordinatePath"] = "render-surface → frozen-affine → UIKit-window → UIKit-view"
         report["ownedContacts"] = owners.sorted { $0.key < $1.key }.map { id, contact in
             ["id": Double(id), "localX": Double(contact.localPoint.x), "localY": Double(contact.localPoint.y),

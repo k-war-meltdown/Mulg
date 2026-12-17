@@ -178,6 +178,7 @@ public final class InputRouter {
     public private(set) var nativeInterfaceActive = false
     private var nativeInterfaceRequested = false
     private var nativeButtons: Set<Int> = []
+    private var cancelledGameClick = false
     public var mode: ControlMode {
         nativeInterfaceActive && modes.mode != .editor ? .textInput : modes.mode
     }
@@ -189,6 +190,7 @@ public final class InputRouter {
         guard active || nativeButtons.isEmpty else { return }
         guard nativeInterfaceActive != active else { return }
         nativeInterfaceActive = active
+        if active && fakeMouse.hasGameContact { cancelledGameClick = true }
         releaseInputs()
         onMappedModeChanged?()
         lastMouseConsumed = false
@@ -294,6 +296,7 @@ public final class InputRouter {
         cursorKeyTap = false
         heldCursorKeys.removeAll()
         nativeButtons.removeAll()
+        cancelledGameClick = false
         setNativeInterfaceActive(nativeInterfaceRequested)
         updateCursorCapture()
         if !rawCalibration.isReady { rawCalibration = RawMouseCalibration() }
@@ -730,6 +733,11 @@ public final class InputRouter {
 
     public func mouseButton(_ button: Int, pressed: Bool) -> Bool {
         guard !stopped else { return false }
+        // A web view opened on game touch-down. It never received this press.
+        if button == 0, cancelledGameClick {
+            cancelledGameClick = false
+            if !pressed { return true }
+        }
         if pressed && button == 2 { cursorKeyTap = false }
         if nativeInterfaceActive && mode != .editor {
             if pressed { nativeButtons.insert(button) }

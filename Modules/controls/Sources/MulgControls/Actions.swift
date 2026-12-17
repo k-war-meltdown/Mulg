@@ -1144,7 +1144,15 @@ public final class ScrollDragAction: MulgAction {
 /// Clicks and drags at the cursor while it is shown (upstream FakeMouseAction).
 @MainActor
 public final class FakeMouseAction: MulgAction {
+    struct GameContact {
+        let move: @MainActor (CGPoint) -> Bool
+        /// A nil position cancels the contact without clicking at the last cursor location.
+        let finish: @MainActor (CGPoint?) -> Void
+    }
+
     private let injector: any TouchInjecting
+    private var beginGameContact: (@MainActor (CGPoint) -> GameContact?)?
+    private var gameContact: GameContact?
     private var touchID: Int?
     private var position: CGPoint = .zero
     private var suspended = false
@@ -1155,32 +1163,63 @@ public final class FakeMouseAction: MulgAction {
         self.injector = injector
     }
 
+    static func usesGameContact(bundleIdentifier: String, playMode: PlayMode) -> Bool {
+        bundleIdentifier == "com.elementagames.silverpalace.apple" && playMode == .touch
+    }
+
+    convenience init(injector: any TouchInjecting, bundleIdentifier: String, playMode: PlayMode,
+                     beginGameContact: @escaping @MainActor (CGPoint) -> GameContact?) {
+        self.init(injector: injector)
+        if Self.usesGameContact(bundleIdentifier: bundleIdentifier, playMode: playMode) {
+            self.beginGameContact = beginGameContact
+        }
+    }
+
     public func press(at point: CGPoint) {
-        guard !suspended, touchID == nil, point.x.isFinite, point.y.isFinite else { return }
+        guard !suspended, !isPressed, point.x.isFinite, point.y.isFinite else { return }
         position = point
-        injector.touch(&touchID, at: point, phase: .began)
+        // The hit at press time owns the entire gesture, even if a web view opens on release.
+        gameContact = beginGameContact?(point)
+        if gameContact == nil { injector.touch(&touchID, at: point, phase: .began) }
     }
 
     public func drag(to point: CGPoint) {
-        guard !suspended, touchID != nil, point.x.isFinite, point.y.isFinite else { return }
+        guard !suspended, isPressed, point.x.isFinite, point.y.isFinite else { return }
         position = point
+        if let gameContact {
+            if !gameContact.move(point) { invalidate() }
+            return
+        }
         injector.touch(&touchID, at: point, phase: .moved)
     }
 
     public func release(at point: CGPoint? = nil) {
-        if let point, point.x.isFinite, point.y.isFinite { position = point }
+        guard isPressed else { return }
+        let validPoint = point.flatMap { $0.x.isFinite && $0.y.isFinite ? $0 : nil }
+        if let gameContact {
+            self.gameContact = nil
+            gameContact.finish(validPoint)
+            return
+        }
+        if let validPoint { position = validPoint }
         injector.touch(&touchID, at: position, phase: .ended)
     }
 
-    public func resize(to metrics: ScreenMetrics) { injector.cancel(&touchID, at: position) }
+    public func resize(to metrics: ScreenMetrics) { invalidate() }
     public func setLiveResizing(_ resizing: Bool) {
         suspended = resizing
         if resizing { invalidate() }
     }
 
-    public var isPressed: Bool { touchID != nil }
+    public var isPressed: Bool { touchID != nil || gameContact != nil }
+    var hasGameContact: Bool { gameContact != nil }
 
     public func invalidate() {
+        if let gameContact {
+            self.gameContact = nil
+            gameContact.finish(nil)
+            return
+        }
         injector.cancel(&touchID, at: position)
     }
 }
