@@ -8,7 +8,7 @@
 //  and viewport the game derives from it stays consistent: Mulg never resizes a game's images itself
 //  (that broke cameras and lighting, removed 2026-10-30). The scale is found as
 //  the pipeline's renderScale property, a SetRenderScale(float) method or a float renderScale field;
-//  Unity's ScalableBufferManager is also kept at 1.0. Main thread only: Unity's managed code runs there.
+//  The typed scene adapter owns ScalableBufferManager. Main thread only: Unity's managed code runs there.
 //
 
 #import "MulgGraphicsHooks.h"
@@ -65,7 +65,7 @@ enum { FieldStatic = 0x10 };
 /// GraphicsSettings' getter for the active pipeline (quality override included), once found.
 static void *pipeline_getter;
 /// Unity's dynamic resolution (static): its scale factors and ResizeBuffers(float, float).
-static void *buffer_width, *buffer_height, *buffer_resize;
+static void *buffer_width, *buffer_height;
 static bool buffer_looked_up;
 /// The pipeline class last seen and how its scale is reached (property, setter only, or field).
 static void *scale_class, *get_scale, *set_scale, *scale_field;
@@ -73,7 +73,7 @@ static void *scale_class, *get_scale, *set_scale, *scale_field;
 static void *setter_applied_to;
 static float game_scale = -1;
 static bool replaced;
-static int applied_count, buffer_resets;
+static int applied_count;
 static char pipeline_name[96], scale_path[32] = "none", scale_members[768];
 /// Diagnostics: Camera.allCameras, and every float instance field of the pipeline whose name holds "scale".
 static void *camera_all;
@@ -134,17 +134,17 @@ static bool is_scale_field(const char *name) {
     return false;
 }
 
-/// Further float render scales on the pipeline (Pulsar's m_SceneRenderScale scales the 3D scene apart
-/// from renderScale): every instance float named *RenderScale*, except editor scene-view and min/max
-/// bounds. Each below 1.0 is raised to 1.0 and its game value kept for giving back.
+/// Keep the legacy scene-only fallback. Lighting properties need typed setters
+/// so Unity can rebuild dependent attachments. Never sweep arbitrary scale
+/// fields (UI, blur, temporal history, etc.) into the scene override.
 enum { ExtraScaleCount = 4 };
 static void *extra_fields[ExtraScaleCount];
 static float extra_game[ExtraScaleCount];
 static int extra_count, extra_raised;
 
 static bool is_extra_scale(const char *name) {
-    return name && strcasestr(name, "renderscale") && !strcasestr(name, "sceneview") && !strcasestr(name, "min")
-        && !strcasestr(name, "max") && !is_scale_field(name);
+    return name && (!strcasecmp(name, "sceneRenderScale") || !strcasecmp(name, "m_SceneRenderScale")
+        || !strcasecmp(name, "_sceneRenderScale") || !strcasecmp(name, "mSceneRenderScale"));
 }
 
 /// Raises (or, switched off, gives back) the extra scales on this pipeline object.
@@ -282,7 +282,6 @@ static void find_statics(void *domain, bool diagnostics) {
             buffer_looked_up = true;
             buffer_width = il2cpp.method(buffers, "get_widthScaleFactor", 0);
             buffer_height = il2cpp.method(buffers, "get_heightScaleFactor", 0);
-            buffer_resize = il2cpp.method(buffers, "ResizeBuffers", 2);
         }
         void *cameras = !diagnostics || camera_all ? NULL : il2cpp.class_from_name(image, "UnityEngine", "Camera");
         if (cameras) camera_all = il2cpp.method(cameras, "get_allCameras", 0);
@@ -310,18 +309,6 @@ static float call_float(void *method, void *object) {
     return exception ? -1 : value;
 }
 
-/// Unity's dynamic resolution, when the game lowered it (Unity keeps it until ResizeBuffers again).
-static void reset_buffers(void) {
-    if (!buffer_width || !buffer_height || !buffer_resize) return;
-    float width = call_float(buffer_width, NULL), height = call_float(buffer_height, NULL);
-    if (width <= 0 || height <= 0 || (width >= 0.999f && height >= 0.999f)) return;
-    float one = 1.0f, also = 1.0f;
-    void *arguments[] = { &one, &also }, *exception = NULL;
-    il2cpp.invoke(buffer_resize, NULL, arguments, &exception);
-    if (!exception && buffer_resets++ == 0)
-        os_log(os_log_create("io.mulg", "graphics"), "Unity dynamic resolution %.3fx%.3f -> 1.0", width, height);
-}
-
 MulgUnityRenderScaleState mulg_graphics_unity_render_scale_apply(BOOL enabled) {
     if (!enabled && !replaced) return MulgUnityRenderScaleNone;
     if (!resolve_il2cpp()) return MulgUnityRenderScaleUnavailable;
@@ -334,7 +321,6 @@ MulgUnityRenderScaleState mulg_graphics_unity_render_scale_apply(BOOL enabled) {
     if (!pipeline_getter || !buffer_looked_up || (diagnostics && !camera_all)) find_statics(domain, diagnostics);
     if (!pipeline_getter) return MulgUnityRenderScaleWaiting;
     il2cpp.thread_attach(domain);
-    if (enabled) reset_buffers();
     void *exception = NULL;
     void *pipeline = il2cpp.invoke(pipeline_getter, NULL, NULL, &exception);
     // No pipeline asset: the built-in renderer draws at the screen size, which forced resolution sets.
@@ -448,7 +434,6 @@ NSDictionary *mulg_graphics_unity_render_scale_report(void) {
         @"unityRenderScaleMembers": @(scale_members),
         @"unityGameRenderScale": @(game_scale),
         @"unityRenderScaleApplied": @(applied_count),
-        @"unityDynamicResolutionResets": @(buffer_resets),
         @"unityExtraScalesRaised": @(extra_raised),
         @"unityQualityLevel": @(quality_level),
         @"unityQualityHighest": @(quality_highest),

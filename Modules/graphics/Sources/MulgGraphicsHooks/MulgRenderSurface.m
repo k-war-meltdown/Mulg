@@ -8,6 +8,17 @@
 #include <stdatomic.h>
 #include <string.h>
 
+// A window rounded to whole points can miss a fixed pixel target by a few
+// columns. Correct only that small discrepancy in Unity's resize notification.
+// Keep real bounds for materially different aspect ratios and during restoration.
+static CGSize unity_resize_points(CGSize bounds, CGFloat scale, MulgForcedSize target) {
+    if (!isfinite(scale) || scale <= 0 || target.width < 2 || target.height < 2 ||
+        !isfinite(bounds.width) || !isfinite(bounds.height) ||
+        fabs(bounds.height * scale - target.height) > 0.001 ||
+        fabs(bounds.width * scale - target.width) > 2 * scale) return bounds;
+    return CGSizeMake(nextafter(target.width / scale, INFINITY), bounds.height);
+}
+
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
@@ -77,6 +88,26 @@ static BOOL unity_resize_available(UIView *view) {
         && strcmp([signature getArgumentTypeAtIndex:2], @encode(CGSize)) == 0;
 }
 
+static CGSize unity_surface_points(UIView *view) {
+    if (view != renderView || !mulg_graphics_forced_resolution_enabled()) return view.bounds.size;
+    return unity_resize_points(view.bounds.size, view.contentScaleFactor, mulg_graphics_forced_target());
+}
+
+// Unity also sends onUpdateSurfaceSize: from layoutSubviews, after our
+// explicit resize. Keep those notifications consistent with the same target.
+static IMP previousUnityUpdate;
+static unsigned correctedUpdates;
+static void unity_update_size(UIView *view, SEL selector, CGSize size) {
+    if (NSThread.isMainThread && view == renderView && CGSizeEqualToSize(size, view.bounds.size)) {
+        CGSize corrected = unity_surface_points(view);
+        if (!CGSizeEqualToSize(size, corrected)) {
+            size = corrected;
+            correctedUpdates++;
+        }
+    }
+    ((void (*)(id, SEL, CGSize))previousUnityUpdate)(view, selector, size);
+}
+
 static void notify_renderer(UIView *view) {
     if (unity_resize_available(view)) {
         // UnityView's normal resize entry point reports bounds * contentScaleFactor to
@@ -84,7 +115,11 @@ static void notify_renderer(UIView *view) {
         // changes because the logical bounds did not change. Let Unity rebuild its own
         // attachments during its next render loop; never mutate engine ivars or GPU targets.
         adapter = @"UnityView.onUpdateSurfaceSize";
-        ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(onUpdateSurfaceSize:), view.bounds.size);
+        if (!previousUnityUpdate && view == renderView) {
+            mulg_swizzle_checked_owned("graphics", NSClassFromString(@"UnityView"), @selector(onUpdateSurfaceSize:),
+                (IMP)unity_update_size, &previousUnityUpdate, @encode(void), @[@(@encode(CGSize))]);
+        }
+        ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(onUpdateSurfaceSize:), unity_surface_points(view));
     } else if ([view isKindOfClass:MTKView.class]) {
         adapter = @"MTKView.drawableSize";
         CGSize bounds = view.bounds.size;
@@ -114,8 +149,8 @@ void mulg_graphics_update_render_surface(CAMetalLayer *layer, int pixelHeight) {
             UIView *old = renderView;
             old.contentScaleFactor = savedViewScale;
             old.layer.contentsScale = savedLayerScale;
-            if (old.window && !old.window.hidden) notify_renderer(old);
             renderView = nil;
+            if (old.window && !old.window.hidden) notify_renderer(old);
             lastBounds = CGSizeZero;
             lastScale = 0;
         }
@@ -152,7 +187,7 @@ void mulg_graphics_request_unity_surface_rebuild(void) {
     if (!view || !view.window || view.window.hidden || !unity_resize_available(view)) return;
     // The same entry point a resize uses: Unity marks its surface for recreation and rebuilds it,
     // with its own parameters, on its next frame.
-    ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(onUpdateSurfaceSize:), view.bounds.size);
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(onUpdateSurfaceSize:), unity_surface_points(view));
 }
 
 // MARK: - Full resolution (graphics.fullResolution)
@@ -224,7 +259,7 @@ NSDictionary *mulg_graphics_render_surface_report(CAMetalLayer *layer) {
     UIView *view = [layer.delegate isKindOfClass:UIView.class] ? (UIView *)layer.delegate : nil;
     return @{@"renderViewClass": view ? NSStringFromClass(view.class) : @"none",
         @"viewContentScale": @(view.contentScaleFactor), @"layerContentsScale": @(layer.contentsScale),
-        @"resolutionAdapter": adapter ?: @"none",
+        @"resolutionAdapter": adapter ?: @"none", @"unityCorrectedLayoutUpdates": @(correctedUpdates),
         @"requestedViewPixelWidth": @(floor(view.bounds.size.width * view.contentScaleFactor)),
         @"requestedViewPixelHeight": @(floor(view.bounds.size.height * view.contentScaleFactor))};
 }

@@ -107,6 +107,8 @@ public final class GraphicsModule: GameModule {
             mulg_graphics_set_scene_trace_enabled(false)
             self.unityResolutionRetry?.invalidate()
             self.unityResolutionRetry = nil
+            mulg_graphics_unity_graph(0, 0)
+            _ = mulg_graphics_unity_pass_ready(0, 0)
             self.unityRenderScaleTimer?.invalidate()
             self.unityRenderScaleTimer = nil
         }
@@ -515,6 +517,7 @@ public final class GraphicsModule: GameModule {
         report["recentRenderPassSizes"] = mulg_graphics_recent_render_pass_sizes()
         report["nativeSceneResolutionVerified"] = false
         report["nativeSceneResolution"] = nativeScene.report
+        report["unityLighting"] = mulg_native_scene_report()["effectControls"]
         if !coreOnly && context.settings.mulg.graphics.nativeSceneResolution {
             report["sceneAllocationTrace"] = mulg_graphics_scene_trace()
         }
@@ -746,7 +749,15 @@ extension GraphicsModule {
         }
         // Mid-resize the size is not final; the end of the resize applies it.
         if enabled && (resizing || target == nil) { return }
+        let previous = mulg_graphics_forced_target()
+        let wasForced = mulg_graphics_forced_resolution_enabled()
         mulg_graphics_set_forced_resolution(enabled, Int32(target?.width ?? 0), Int32(target?.height ?? 0))
+        // The view scale is applied before the engine request. Reconcile a
+        // fixed-width change even when its height and UIKit bounds stayed put.
+        if settings.fixedRenderSize != nil && settings.mulg.display.retina &&
+            (wasForced != enabled || previous.width != Int32(target?.width ?? 0) || previous.height != Int32(target?.height ?? 0)) {
+            mulg_graphics_request_unity_surface_rebuild()
+        }
         if enabled { installUnityResolution() }
         // UnityFramework can load after the startup hooks: by the first render layer its classes exist.
         if enabled, !unityPlayerHookClaimed, mulg_graphics_install_unity_display_hook() {
@@ -779,7 +790,26 @@ extension GraphicsModule {
                 _ = mulg_graphics_unity_display_apply()
                 _ = mulg_graphics_unity_surface_apply()
             }
-            self.nativeScene.reconcile(requested: nativeRequested, outputForced: enabled, metalFXActive: self.metalFXEnabled) {
+            let target = mulg_graphics_forced_target()
+            let gameUpscaling: Bool
+            if case .gameUsesOwnMetalFX? = self.blocker { gameUpscaling = true } else { gameUpscaling = false }
+            let unityPlayer = self.unityPlayerHookClaimed || mulg_graphics_is_unity_engine() || mulg_graphics_unity_resolution_active()
+            let effects = enabled && !self.metalFXEnabled && !gameUpscaling && target.width > 1 && target.height > 1
+                && (unityPlayer || self.nativeScene.managesScene || !self.unityRenderScaleUnavailable)
+            // A quality change can replace the active pipeline and its lighting values.
+            // Discover the new asset after Unity has applied the selected quality.
+            if effects && !self.unityRenderScaleUnavailable {
+                mulg_graphics_unity_quality_apply(self.context?.settings.mulg.graphics.unityHighestQuality == true)
+            }
+            let track = effects && unityPlayer
+            mulg_graphics_unity_graph(track ? target.width : 0, track ? target.height : 0)
+            mulg_native_scene_effect_target(effects ? target.width : 0, effects ? target.height : 0)
+            if !effects || (!nativeRequested && self.nativeScene.managesScene) {
+                guard mulg_native_scene_effects_only(false) else { return false }
+            }
+            self.nativeScene.reconcile(requested: nativeRequested, outputForced: enabled,
+                                       metalFXActive: self.metalFXEnabled || gameUpscaling,
+                                       releaseEffects: { mulg_native_scene_effects_only(false) }) {
                 _ = mulg_graphics_unity_render_scale_apply(false)
             }
             if !self.nativeScene.managesScene && !self.unityRenderScaleUnavailable {
@@ -788,12 +818,24 @@ extension GraphicsModule {
                     if self.unityRenderScaleMisses >= 30 { self.unityRenderScaleUnavailable = true }
                 }
             }
-            if !self.unityRenderScaleUnavailable || self.nativeScene.managesScene {
+            if effects && self.nativeScene.acceptsLightingOnly {
+                // A custom scene publisher owns scene and dynamic scale. Only
+                // use independent, typed lighting setters alongside it.
+                _ = mulg_graphics_apply_unity_effects(true)
+            } else if effects && !self.nativeScene.managesScene && (!nativeRequested || self.nativeScene.unsupported) &&
+                        (unityPlayer || !self.unityRenderScaleUnavailable) {
+                _ = mulg_graphics_apply_unity_effects(false)
+            } else if !mulg_native_scene_effects_only(false) {
+                return false
+            }
+            if !effects && (!self.unityRenderScaleUnavailable || self.nativeScene.managesScene) {
                 mulg_graphics_unity_quality_apply(enabled && self.context?.settings.mulg.graphics.unityHighestQuality == true)
             }
             if self.nativeScene.needsRestoreRetry { return false }
             if nativeOutput == .waiting || mulg_mobile_preset_output_owns_values() { return false }
-            return !enabled || (self.unityRenderScaleUnavailable && !self.nativeScene.managesScene && !self.nativeScene.waitingForEngine)
+            // Native call caches can populate well after managed discovery ends.
+            if enabled && unityPlayer { return false }
+            return !enabled || (self.unityRenderScaleUnavailable && !mulg_native_scene_owns_values() && !self.nativeScene.managesScene && !self.nativeScene.waitingForEngine)
         }
         if check(enabled, nativeRequested, initialOutput) {
             unityRenderScaleTimer?.invalidate()

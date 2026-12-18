@@ -106,7 +106,7 @@ NSArray<NSString *> *mulg_graphics_render_pass_sizes(void);
 NSDictionary *mulg_graphics_recent_render_pass_sizes(void);
 /// Opt-in bounded CPU call sites for large render targets allocated through a discovered device.
 void mulg_graphics_set_scene_trace_enabled(BOOL enabled);
-/// Explicit graphics-debug sessions only; normal launches install no render-pass probe.
+/// Enable diagnostic counts separately from the forced Unity dependency probe.
 void mulg_graphics_set_diagnostics_enabled(BOOL enabled);
 BOOL mulg_graphics_diagnostics_enabled(void);
 // Main-thread scope for a verified game allocator return address. Returns the previous scope.
@@ -130,6 +130,12 @@ typedef NS_ENUM(NSInteger, MulgUnityResolutionState) {
 void mulg_graphics_set_forced_resolution(BOOL enabled, int width, int height);
 BOOL mulg_graphics_forced_resolution_enabled(void);
 MulgForcedSize mulg_graphics_forced_target(void);
+/// Main thread. Zero cancels the bounded Metal attachment check.
+void mulg_graphics_unity_graph(int32_t width, int32_t height);
+BOOL mulg_graphics_unity_pass_ready(int32_t width, int32_t height);
+static inline BOOL mulg_graphics_apply_unity_effects(BOOL lightingOnly) {
+    return mulg_native_scene_forced_effects(mulg_graphics_unity_pass_ready, lightingOnly);
+}
 /// `target` once both are known, whatever the game asked for; otherwise `requested` (pure).
 MulgForcedSize mulg_graphics_forced_size(MulgForcedSize requested, MulgForcedSize target);
 /// Replaces Unity's Screen.SetResolution internal call once Unity registered it.

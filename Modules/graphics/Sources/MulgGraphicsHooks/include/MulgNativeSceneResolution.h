@@ -15,6 +15,13 @@ typedef NS_ENUM(NSInteger, MulgNativeSceneState) {
 
 /// Main-thread engine API adapters. Probe only inspects metadata and reads engine state.
 /// Adapters use engine methods and make no direct writes to GPU resources, camera state or game files.
+/// Configure optional Unity lighting and shadow controls before reconciling native scene ownership.
+void mulg_native_scene_effect_target(int32_t width, int32_t height);
+/// For forced output when native scene scaling is off. Release before handover.
+BOOL mulg_native_scene_effects_only(BOOL enabled);
+/// Like effects_only, also own verified Unity scalable attachments until release.
+typedef BOOL (*MulgUnityPassCheck)(int32_t width, int32_t height);
+BOOL mulg_native_scene_forced_effects(MulgUnityPassCheck check, BOOL lightingOnly);
 MulgNativeSceneState mulg_native_scene_probe(void);
 MulgNativeSceneState mulg_native_scene_update(BOOL enabled);
 BOOL mulg_native_scene_owns_values(void);

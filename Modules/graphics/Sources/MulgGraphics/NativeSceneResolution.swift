@@ -55,11 +55,16 @@ final class NativeSceneResolution {
     }
 
     var managesScene: Bool { active != nil }
+    var acceptsLightingOnly: Bool {
+        status == "engineAccepted" && (active is MobilePresetNativeSceneResolutionAdapter ||
+            active is PostProcessNativeSceneResolutionAdapter)
+    }
+    var unsupported: Bool { status == "unsupported" }
     var hasRequest: Bool { enabled || managesScene }
     var needsRestoreRetry: Bool { active?.ownsEngineValues == true && restorationAttempts < 3 }
     var waitingForEngine: Bool { status == "waitingForEngine" || status == "presetStaged" }
 
-    func reconcile(requested: Bool, outputForced: Bool, metalFXActive: Bool, releaseLegacy: () -> Void) {
+    func reconcile(requested: Bool, outputForced: Bool, metalFXActive: Bool, releaseEffects: () -> Bool = { true }, releaseLegacy: () -> Void) {
         enabled = requested
         let eligible = requested && outputForced && !metalFXActive
         if !eligible || restorationAttempts > 0 {
@@ -87,6 +92,7 @@ final class NativeSceneResolution {
             for adapter in adapters {
                 switch adapter.probe() {
                 case .ready:
+                    guard releaseEffects() else { status = "restorationPending"; return }
                     releaseLegacy()
                     active = adapter
                     observed = adapter

@@ -47,6 +47,14 @@ MulgSwizzleResult mulg_swizzle_checked_owned(const char *owner, Class cls, SEL s
 }
 
 int main(void) { @autoreleasepool {
+    CGSize rounded = CGSizeMake(1863, 1049);
+    CGFloat scale = nextafter(2160.0 / rounded.height, INFINITY);
+    MulgForcedSize fixed = {3840, 2160};
+    CGSize adjusted = unity_resize_points(rounded, scale, fixed);
+    assert(floor(rounded.width * scale) == 3836 && floor(adjusted.width * scale) == 3840);
+    assert(floor(adjusted.height * scale) == 2160);
+    assert(CGSizeEqualToSize(unity_resize_points(rounded, scale, (MulgForcedSize){0}), rounded));
+    assert(CGSizeEqualToSize(unity_resize_points(rounded, scale, (MulgForcedSize){4096, 2160}), rounded));
     assert(mulg_graphics_install_unity_display_hook());
     mulg_graphics_set_forced_resolution(YES, 3840, 2160);
     assert(!mulg_graphics_unity_display_apply() && requests == 0); // Display is not ready yet.
