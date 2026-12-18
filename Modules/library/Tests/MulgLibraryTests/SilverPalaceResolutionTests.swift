@@ -35,6 +35,12 @@ import MulgContracts
         #expect(migrated.contains("r.Shadow.MaxCSMResolution=4096"))
         #expect(migrated.contains("r.SSR.HalfResSceneColor=0"))
         #expect(migrated.contains("r.Cartoon.Mobile.SpecialMaskShadow.HalfRes=0"))
+        #expect(migrated.contains("r.Streaming.UseAllMips=1"))
+        let version3 = migrated.components(separatedBy: "r.Streaming.MaxEffectiveScreenSize=")[0]
+            + "; Mulg Unreal resolution end\n"
+        try Data(version3.utf8).write(to: file)
+        try apply()
+        #expect(try String(contentsOf: file, encoding: .utf8) == migrated)
         let previous = migrated.components(separatedBy: "r.LocalFogVolume.HalfResolution=")[0]
             + "; Mulg Unreal resolution end\n"
         try Data(previous.utf8).write(to: file)
@@ -91,6 +97,14 @@ import MulgContracts
         #expect(active.components(separatedBy: "r.ScreenPercentage=100").count == 2)
         #expect(active.contains("r.DynamicRes.OperationMode=0"))
         #expect(!active.contains("r.CustomScreenPercentage"))
+        #expect(active.components(separatedBy: "r.Streaming.UseAllMips=1").count == 2)
+        #expect(active.contains("r.Streaming.MaxEffectiveScreenSize=0"))
+        #expect(active.contains("r.Streaming.MipBias=0"))
+        #expect(active.contains("r.Streaming.Boost=1.5"))
+        #expect(!active.contains("r.Streaming.FullyLoadUsedTextures"))
+        settings.resolution = ResolutionMode.p1440.rawValue
+        try apply()
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("r.Streaming."))
         settings.resolution = ResolutionMode.native5K.rawValue
         try apply()
         let changed = try String(contentsOf: file, encoding: .utf8)
