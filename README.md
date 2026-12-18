@@ -11,14 +11,14 @@
 
 ## Features
 
-- **True 4K rendering** at 3840 × 2160 in compatible games, with 5K output and HDR where supported.
-- **Up to 120 FPS** in supported titles, with frame pacing, shader caching, and optional MetalFX upscaling.
+- **4K and 5K rendering** in compatible Unity and Unreal games, with HDR where supported.
+- **Up to 120 FPS** in compatible Unity and Unreal games, with frame pacing, shader caching, and optional MetalFX upscaling.
 - **Custom controls** for keyboard, mouse, and controllers, with an in-game mapping editor.
 - **Local game library** with IPA import, external-drive storage, and built-in diagnostics.
 
 ## Tested games
 
-Genshin Impact · Honkai: Star Rail · BLEACH: Soul Resonance
+Genshin Impact · Honkai: Star Rail · BLEACH: Soul Resonance · Silver Palace
 
 ## Contributing
 

@@ -964,6 +964,11 @@ public final class ControlsModule: GameModule {
             "mappedControls": dispatcher.actions.compactMap(\.inputDiagnostics)]
         #if canImport(UIKit) && !os(watchOS)
         report["hudAnchors"] = hudTracker?.report ?? [:]
+        if FakeMouseAction.usesGameContact(bundleIdentifier: context.bundleIdentifier, playMode: context.settings.mulg.controls.playMode) {
+            report["gameTouch"] = mulg_controls_game_touch_report()
+            report["mouseIsolationEnabled"] = isolateGameMouse
+            report["mouseIsolation"] = mulg_controls_mouse_isolation_report()
+        }
         #endif
         if let plan = router.controlPlan {
             report["adaptiveControlPlan"] = ["game": plan.game, "context": plan.context,

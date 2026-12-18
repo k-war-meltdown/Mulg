@@ -12,6 +12,52 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 
+// Unreal reads ViewSize after CalculateContentScaleFactor on startup and layout.
+// Change it before the renderer allocates color, depth and history together.
+// Keep UIKit geometry alone. Only opt in to known, type-checked UE interfaces.
+static IMP previousCalculate, previousUpdate;
+static CGSize unrealTarget;
+static _Atomic(unsigned) calculations, updates;
+
+static void unreal_calculate(id view, SEL cmd, int width, int height) {
+    ((void (*)(id, SEL, int, int))previousCalculate)(view, cmd, width, height);
+    if (width <= 0 || height <= 0) return;
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(view, @selector(setViewSize:), unrealTarget);
+    atomic_fetch_add(&calculations, 1);
+}
+
+static void unreal_update(id view, SEL cmd, unsigned width, unsigned height) {
+    if (width && height) {
+        width = (unsigned)unrealTarget.width;
+        height = (unsigned)unrealTarget.height;
+        atomic_fetch_add(&updates, 1);
+    }
+    ((void (*)(id, SEL, unsigned, unsigned))previousUpdate)(view, cmd, width, height);
+}
+
+BOOL mulg_graphics_install_unreal_size(int width, int height) {
+    if (width < 2 || height < 2 || width > 16384 || height > 16384) return NO;
+    Class cls = objc_lookUpClass("FIOSView");
+    if (!cls || ![cls isSubclassOfClass:UIView.class]) return NO;
+    NSMethodSignature *setter = [cls instanceMethodSignatureForSelector:@selector(setViewSize:)];
+    if (setter.numberOfArguments != 3 || strcmp(setter.methodReturnType, @encode(void))
+        || strcmp([setter getArgumentTypeAtIndex:2], @encode(CGSize))) return NO;
+    if (previousCalculate) return CGSizeEqualToSize(unrealTarget, CGSizeMake(width, height));
+    unrealTarget = CGSizeMake(width, height);
+    if (mulg_swizzle_checked_owned("graphics", cls, @selector(CalculateContentScaleFactor:ScreenHeight:),
+        (IMP)unreal_calculate, &previousCalculate, @encode(void),
+        @[@(@encode(int)), @(@encode(int))]) != MulgSwizzleResultReplaced) return NO;
+    mulg_swizzle_checked_owned("graphics", cls, @selector(UpdateRenderWidth:andHeight:),
+        (IMP)unreal_update, &previousUpdate, @encode(void), @[@(@encode(unsigned)), @(@encode(unsigned))]);
+    return YES;
+}
+
+NSDictionary *mulg_graphics_unreal_report(void) {
+    return @{@"width": @(unrealTarget.width), @"height": @(unrealTarget.height),
+             @"calculations": @(atomic_load(&calculations)), @"updates": @(atomic_load(&updates)),
+             @"resizeHook": @(previousUpdate != NULL)};
+}
+
 // Only the selected game's backing view is changed. Window bounds, transforms, and
 // UIKit's screen scale remain native, so resolution does not enlarge the window.
 static __weak UIView *renderView;
@@ -183,6 +229,8 @@ NSDictionary *mulg_graphics_render_surface_report(CAMetalLayer *layer) {
         @"requestedViewPixelHeight": @(floor(view.bounds.size.height * view.contentScaleFactor))};
 }
 #else
+BOOL mulg_graphics_install_unreal_size(int width, int height) { return NO; }
+NSDictionary *mulg_graphics_unreal_report(void) { return @{}; }
 BOOL mulg_graphics_install_full_resolution_hook(void) { return NO; }
 void mulg_graphics_set_full_resolution(BOOL enabled) {}
 int mulg_graphics_full_resolution_raises(void) { return 0; }

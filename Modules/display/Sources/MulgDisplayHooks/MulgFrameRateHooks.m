@@ -45,6 +45,7 @@ static IMP previous_mtk_init_coder;
 
 static char kRequestedRangeKey;
 static char kCadenceKey;
+static char kUnrealPacerKey;
 static NSHashTable<CADisplayLink *> *mulg_links;
 static NSHashTable *mulg_mtk_views;
 static char kRequestedMTKRateKey;
@@ -117,6 +118,13 @@ static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink) {
     CAFrameRateRange range = mulg_display_apply_rules(request, config);
     int target = config.targetFramesPerSecond;
     int hz = config.fixedRefreshRate;
+    // UE's FIOSFramePacer uses the link timestamps to signal the render
+    // thread. Never skip or synthesize its callbacks. When the fixed panel
+    // cannot divide down to the target, let Metal enforce the present cap.
+    if (config.uncapFrameRate && target > 60 && objc_getAssociatedObject(link, &kUnrealPacerKey)) {
+        int ticks = hz > target && hz % target != 0 ? hz : target;
+        return (MulgLinkPolicy){ .range = CAFrameRateRangeMake(1, (float)ticks, (float)ticks) };
+    }
     if (gameLink && config.uncapFrameRate && config.capAtTarget && target > 60
         && target < hz && target > hz / 2) {
         // Some games request a wide range but still prefer 60 inside it.
@@ -217,6 +225,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 
 static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
     MulgLinkCadence *cadence = nil;
+    BOOL unrealPacer = NO;
     // Build 864: every link with a target goes through the proxy, which sends the selector with
     // objc_msgSend exactly as CADisplayLink does (forwarding targets included). Build 871 only
     // proxied one-argument callbacks; Unity's takes none, so Genshin's frames lost the proxy.
@@ -228,6 +237,9 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
         // A callback taking the link may simulate from targetTimestamp - timestamp
         // and must keep the system's actual callback interval and metadata.
         Method callback = class_getInstanceMethod(object_getClass(target), selector);
+        unrealPacer = callback && object_getClass(target) == objc_lookUpClass("FIOSFramePacer")
+            && selector == @selector(signal:) && method_getNumberOfArguments(callback) == 3
+            && mulg_engine_is_game_caller((const void *)method_getImplementation(callback));
         if (callback && method_getNumberOfArguments(callback) == 2 &&
             mulg_engine_is_game_caller((const void *)method_getImplementation(callback))) {
             cadence = [MulgLinkCadence new];
@@ -238,6 +250,7 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
     }
     CADisplayLink *link = ((DisplayLinkFactory)previous_factory)(cls, _cmd, target, selector);
     if (link != nil) {
+        if (unrealPacer) objc_setAssociatedObject(link, &kUnrealPacerKey, @YES, OBJC_ASSOCIATION_RETAIN);
         if (cadence) objc_setAssociatedObject(link, &kCadenceKey, cadence, OBJC_ASSOCIATION_RETAIN);
         os_unfair_lock_lock(&mulg_links_lock);
         [mulg_links addObject:link];

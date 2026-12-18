@@ -32,12 +32,12 @@ int main(void) { @autoreleasepool {
     CostTexture *scene = [CostTexture new], *half = [CostTexture new];
     scene.width = 4092; scene.height = 2160;
     half.width = 2046; half.height = 1080;
-    record_pass((id)scene); record_pass((id)half);
+    record_pass((id)scene, YES); record_pass((id)half, NO);
     // Alternating known sizes must not acquire the discovery lock again.
     // A regression terminates this fixture, rather than hanging the test runner.
     alarm(3);
     os_unfair_lock_lock(&pass_lock);
-    for (int i = 0; i < 1000; i++) { record_pass((id)scene); record_pass((id)half); }
+    for (int i = 0; i < 1000; i++) { record_pass((id)scene, YES); record_pass((id)half, NO); }
     os_unfair_lock_unlock(&pass_lock);
     alarm(0);
     NSArray *counts = mulg_graphics_render_pass_sizes();
@@ -45,11 +45,16 @@ int main(void) { @autoreleasepool {
     assert([counts containsObject:@"2046x1080: 1001 passes"]);
     // Independent render threads discover/cache the same immutable slots.
     dispatch_apply(100, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t i) {
-        record_pass((id)scene); record_pass((id)half);
+        record_pass((id)scene, YES); record_pass((id)half, NO);
     });
     counts = mulg_graphics_render_pass_sizes();
     assert([counts containsObject:@"4092x2160: 1101 passes"]);
     assert([counts containsObject:@"2046x1080: 1101 passes"]);
+    NSArray *sizes = mulg_graphics_recent_render_pass_sizes()[@"sizes"];
+    assert(sizes.count == 2);
+    for (NSDictionary *size in sizes) {
+        assert([size[@"colorDepthPasses"] intValue] == ([size[@"width"] intValue] == 4092 ? 1101 : 0));
+    }
 
     // Normal launch discovers presentation support without interposing encoders.
     Class bufferClass = objc_lookUpClass("CostBuffer");

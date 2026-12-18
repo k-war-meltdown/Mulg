@@ -14,6 +14,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+BOOL mulg_graphics_install_unreal_size(int width, int height);
+NSDictionary *mulg_graphics_unreal_report(void);
+
 typedef struct {
     /// Keep at most one finished frame waiting: maximumDrawableCount = 2 (§6.1).
     int lowLatency;

@@ -132,7 +132,11 @@ public final class DisplayModule: GameModule {
             edrHeadroom: !coreOnly && settings.mulg.display.reportHDRHeadroom
                 ? (headroom.isFinite ? max(1, headroom) : 1) : 0)
         mulg_display_configure(config)
-        updateUnityUnlock(target: coreOnly || !policy.uncap ? 0 : Int32(policy.target), context: context)
+        // Unreal is handled by its display link and launch config. Avoid a
+        // permanent IL2CPP symbol search in a non-Unity renderer.
+        if NSClassFromString("FIOSFramePacer") == nil {
+            updateUnityUnlock(target: coreOnly || !policy.uncap ? 0 : Int32(policy.target), context: context)
+        }
     }
 
     static func hookMode(_ mode: ScreenGeometry.Mode) -> MulgScreenMode {

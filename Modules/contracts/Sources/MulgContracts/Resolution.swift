@@ -201,3 +201,27 @@ extension GameSettings {
         return Int(pixels)
     }
 }
+
+extension GameSettings {
+    /// Unreal allocates the scene independently of the UIKit scale used for input.
+    public var unrealRenderSize: (width: Int, height: Int)? {
+        guard mulg.graphics.forceRenderResolution, mulg.engine.isModuleEnabled(.graphics) else { return nil }
+        let mode = ResolutionMode(setting: resolution)
+        switch mode {
+        case .native4K: return (3840, 2160)
+        case .native5K: return (5120, 2880)
+        case .p1080, .p1440, .p2160:
+            guard let height = mode.renderHeight else { return nil }
+            let ratio = AspectRatioChoice(setting: aspectRatio).ratio
+            return (Int((Double(height * ratio.width) / Double(ratio.height)).rounded()), height)
+        case .custom:
+            let scale = mulg.display.retina && customScaler > 0 ? customScaler : 1
+            guard let width = Self.renderPixels(points: windowWidth, scale: scale),
+                  let height = Self.renderPixels(points: windowHeight, scale: scale),
+                  width > 1, height > 1 else { return nil }
+            return (width, height)
+        case .matchDevice, .display: return fixedRenderSize
+        case .auto, .off, .resizable: return nil
+        }
+    }
+}
