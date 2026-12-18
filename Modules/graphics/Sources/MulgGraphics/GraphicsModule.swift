@@ -51,6 +51,9 @@ public final class GraphicsModule: GameModule {
     private var originalDisplaySync: Bool?
     private var interceptor: GraphicsInterceptor?
     private weak var context: ModuleContext?
+    private var unrealFixed = false
+    private var unrealSampling = false
+    private var unrealSampleTimer: Timer?
     private var installedHooks: MulgGraphicsHook = []
     public private(set) var coreOnly = false
     /// Modules that currently want `FramePresented` events (the performance overlay, latency).
@@ -98,6 +101,8 @@ public final class GraphicsModule: GameModule {
         context.events.subscribe(GameClosing.self) { [weak self] _ in
             guard let self else { return }
             self.closing = true
+            self.unrealSampleTimer?.invalidate()
+            self.unrealSampleTimer = nil
             mulg_graphics_set_diagnostics_enabled(false)
             mulg_graphics_set_scene_trace_enabled(false)
             self.unityResolutionRetry?.invalidate()
@@ -124,9 +129,19 @@ public final class GraphicsModule: GameModule {
             if !event.visible { mulg_graphics_save_shader_archives() }
         }
         let settings = context.settings
+        if !coreOnly, let size = context.launchUnrealRenderSize,
+           mulg_graphics_install_unreal_size(Int32(size.width), Int32(size.height)) {
+            unrealFixed = true
+            // Sample short intervals without requesting a presentation callback every frame.
+            unrealSampling = true
+            scheduleUnrealSample(context)
+            for method in ["CalculateContentScaleFactor:ScreenHeight:", "UpdateRenderWidth:andHeight:"] {
+                try? context.hooks.claim("FIOSView." + method, owner: id, kind: .swizzle, privateAPI: false)
+            }
+        }
         mulg_graphics_set_scene_trace_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics
             && settings.mulg.graphics.nativeSceneResolution)
-        metalFXEnabled = !coreOnly && settings.mulg.graphics.metalFX.enabled
+        metalFXEnabled = !coreOnly && !unrealFixed && settings.mulg.graphics.metalFX.enabled
         preset = settings.mulg.graphics.metalFX.preset
         applyConfig(settings)
         context.events.subscribe(FrameReportingRequested.self) { [weak self, weak context] request in
@@ -196,7 +211,7 @@ public final class GraphicsModule: GameModule {
     /// times, which are only collected while some module asks for them.
     private func updateAutomaticMetalFX(context: ModuleContext) {
         guard !closing else { return }
-        let wanted = !coreOnly && !automaticSpent && !metalFXEnabled && blocker == nil
+        let wanted = !coreOnly && !unrealFixed && !automaticSpent && !metalFXEnabled && blocker == nil
             && context.settings.mulg.graphics.metalFX.automatic
         guard wanted != (automatic != nil) else { return }
         if wanted {
@@ -211,10 +226,10 @@ public final class GraphicsModule: GameModule {
 
     func applyConfig(_ settings: GameSettings) {
         guard !closing else { return }
-        mulg_graphics_set_diagnostics_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics)
+        mulg_graphics_set_diagnostics_enabled(!coreOnly && (unrealSampling || settings.mulg.diagnostics.debugGraphics))
         mulg_graphics_set_scene_trace_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics
             && settings.mulg.graphics.nativeSceneResolution)
-        mulg_graphics_set_render_height(settings.mulg.display.retina ? Int32(settings.targetRenderHeight ?? 0) : 0)
+        mulg_graphics_set_render_height(!unrealFixed && settings.mulg.display.retina ? Int32(settings.targetRenderHeight ?? 0) : 0)
         // Retina off (display.retina) renders one pixel per point, so the full-resolution guard must not raise it.
         mulg_graphics_set_full_resolution(!coreOnly && settings.mulg.graphics.fullResolution && settings.mulg.display.retina)
         // Frame-rate unlock (display.uncapFrameRate, on with "This display" too): present minimums of
@@ -239,7 +254,7 @@ public final class GraphicsModule: GameModule {
             justInTimeFrameStart: !coreOnly && !vsyncOff && settings.mulg.graphics.justInTimeFrameStart ? 1 : 0,
             vsyncDisabled: vsyncOff ? 1 : 0))
         if let mainLayer {
-            mulg_graphics_update_render_surface(mainLayer, Self.renderSurfaceHeight(settings))
+            mulg_graphics_update_render_surface(mainLayer, unrealFixed ? 0 : Self.renderSurfaceHeight(settings))
             mulg_graphics_apply_layer_config(mainLayer)
         }
         applyForcedResolution(settings)
@@ -428,7 +443,7 @@ public final class GraphicsModule: GameModule {
 
     func mainLayerChanged(to layer: CAMetalLayer, context: ModuleContext) {
         guard !closing else { return }
-        mulg_graphics_update_render_surface(layer, Self.renderSurfaceHeight(context.settings))
+        mulg_graphics_update_render_surface(layer, unrealFixed ? 0 : Self.renderSurfaceHeight(context.settings))
         applyForcedResolution(context.settings)
         defer { writeRenderReport(layer: layer, context: context) }
         guard layer !== mainLayer else {
@@ -444,7 +459,7 @@ public final class GraphicsModule: GameModule {
             blocker = nil
             recoverableBlocker = false
             blockedLayer = nil
-            metalFXEnabled = !coreOnly && context.settings.mulg.graphics.metalFX.enabled
+            metalFXEnabled = !coreOnly && !unrealFixed && context.settings.mulg.graphics.metalFX.enabled
             applyConfig(context.settings)
         }
         mulg_graphics_set_main_layer(layer)
@@ -457,8 +472,23 @@ public final class GraphicsModule: GameModule {
 
     // MARK: MetalFX on/off
 
+    private func scheduleUnrealSample(_ context: ModuleContext) {
+        unrealSampleTimer = Timer.scheduledTimer(withTimeInterval: unrealSampling ? 3 : 12, repeats: false) {
+            [weak self, weak context] _ in
+            MainActor.assumeIsolated {
+                guard let self, let context, !self.closing else { return }
+                if self.unrealSampling, let layer = self.mainLayer {
+                    self.writeRenderReport(layer: layer, context: context)
+                }
+                self.unrealSampling.toggle()
+                mulg_graphics_set_diagnostics_enabled(self.unrealSampling || context.settings.mulg.diagnostics.debugGraphics)
+                self.scheduleUnrealSample(context)
+            }
+        }
+    }
+
     private func writeRenderReport(layer: CAMetalLayer, context: ModuleContext) {
-        guard !coreOnly && context.settings.mulg.diagnostics.debugGraphics else { return }
+        guard !coreOnly && (unrealSampling || context.settings.mulg.diagnostics.debugGraphics) else { return }
         guard lastRenderReport.map({ $0.duration(to: .now) >= .seconds(1) }) ?? true else { return }
         lastRenderReport = .now
         var report = mulg_graphics_render_geometry(layer) as? [String: Any] ?? [:]
@@ -472,6 +502,14 @@ public final class GraphicsModule: GameModule {
         report["unityEngineOutputResolution"] = nativeOutput
         if nativeOutput["ownsEngineValues"] as? Bool == true {
             report["forcedResolutionPath"] = "Unity engine rendering request"
+        }
+        if unrealFixed {
+            let view = mulg_graphics_unreal_report()
+            report["unrealView"] = view
+            report["forcedResolution"] = true
+            report["forcedTargetWidth"] = view["width"]
+            report["forcedTargetHeight"] = view["height"]
+            report["forcedResolutionPath"] = "Unreal FIOSView"
         }
         report["renderPassSizes"] = mulg_graphics_render_pass_sizes()
         report["recentRenderPassSizes"] = mulg_graphics_recent_render_pass_sizes()
@@ -499,6 +537,7 @@ public final class GraphicsModule: GameModule {
 
     public func setMetalFX(enabled: Bool, context: ModuleContext) {
         guard !closing, !coreOnly else { return }
+        if enabled, unrealFixed { return }
         if enabled, let blocker {
             context.notices.show(Notice("MetalFX unavailable", lines: [blocker.message], style: .warning))
             return
@@ -509,7 +548,7 @@ public final class GraphicsModule: GameModule {
 
     private func applyMetalFX(enabled: Bool, context: ModuleContext) {
         guard !closing else { return }
-        guard enabled != metalFXEnabled else { return }
+        guard (!enabled || !unrealFixed), enabled != metalFXEnabled else { return }
         if enabled, let blocker {
             context.notices.show(Notice("MetalFX unavailable", lines: [blocker.message], style: .warning))
             return
@@ -662,7 +701,7 @@ extension GraphicsModule {
         guard !closing else { return }
         #if canImport(UIKit) && !os(watchOS)
         guard let context, let layer = GameViewport.shared.layer else { return }
-        mulg_graphics_update_render_surface(layer, Self.renderSurfaceHeight(context.settings))
+        mulg_graphics_update_render_surface(layer, unrealFixed ? 0 : Self.renderSurfaceHeight(context.settings))
         applyForcedResolution(context.settings)
         #endif
     }
@@ -690,7 +729,7 @@ extension GraphicsModule {
 
     /// Keeps the game at the target, or gives it back its own size when the setting is off.
     func applyForcedResolution(_ settings: GameSettings) {
-        guard !closing else { return }
+        guard !unrealFixed, !closing else { return }
         #if canImport(UIKit) && !os(watchOS)
         let enabled = !coreOnly && settings.mulg.graphics.forceRenderResolution
         let nativeRequested = !coreOnly && settings.mulg.graphics.nativeSceneResolution

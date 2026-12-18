@@ -443,6 +443,8 @@ struct LocalSettingsTests {
                                     settings: saved, launch: .normal, bridge: nil)
         #expect(context.settings.targetRenderHeight == nil)
         #expect(!context.settings.mulg.graphics.forceRenderResolution)
+        #expect(context.launchUnrealRenderSize?.width == 3840)
+        #expect(context.launchUnrealRenderSize?.height == 2160)
         #expect(context.settings.resolutionProportions?.width == 3840)
         #expect(context.settings.resolutionProportions?.height == 2160)
         #expect(context.updateSettings { $0.mulg.engine.muteWhenUnfocused.toggle() })

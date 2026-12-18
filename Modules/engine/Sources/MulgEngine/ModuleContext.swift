@@ -15,6 +15,10 @@ public final class ModuleContext {
     /// The game's settings: loaded at start-up, then kept in step with the file (`reloadSettings`).
     public private(set) var settings: GameSettings
     private let launchSettings: GameSettings
+    /// Menu compatibility suppresses generic surface forcing, but UE sizes its own scene.
+    public var launchUnrealRenderSize: (width: Int, height: Int)? {
+        launch.isMinimal ? nil : launchSettings.unrealRenderSize
+    }
     public let launch: SafeMode.Launch
     public let events: EventBus
     public let hooks: HookRegistry

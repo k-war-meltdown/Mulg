@@ -56,7 +56,7 @@ struct FrameRateUnlockSection: View {
         } header: {
             Text("Frame rate", bundle: .module)
         } footer: {
-            Text("For games whose own settings stop at 60 FPS. Up to \(refreshRate) FPS on this display: the game's display link, Unity's frame-rate setting (games that keep Unity's interfaces, such as Ragnarok) and 1/60 s present pacing are raised. A frame-rate cap under Graphics still applies. Games tied to 60 FPS may run too fast; switch it off then.", bundle: .module)
+            Text("Applies automatically to compatible Unity and Unreal games. Restart Unreal games after switching this on or off so the engine reloads its frame limit. Your Graphics cap and display refresh rate still apply. Turn this off if gameplay speeds up.", bundle: .module)
         }
     }
 }

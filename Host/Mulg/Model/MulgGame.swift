@@ -198,7 +198,9 @@ class MulgGame: BaseApp {
                 let recovery = LaunchEnvironment.needsMinimalRecovery(
                     marker: store.paths.safeModeMarker(for: bundleIdentifier), settings: launchSettings)
                 do {
-                    try SilverPalaceResolution.prepare(root: dataRoot, settings: launchSettings, recovery: recovery)
+                    try UnrealResolution.prepare(root: dataRoot, bundleURL: appURL,
+                                                 settings: launchSettings, recovery: recovery,
+                                                 displayMaximum: NSScreen.main?.maximumFramesPerSecond ?? 60)
                 } catch {
                     // A read-only config must not prevent a normal launch.
                     Log.shared.error(error)

@@ -41,6 +41,8 @@ static Class fixture_class(const char *name) {
 
 int main(void) { @autoreleasepool {
     connected = [FixtureMouse new];
+    assert(mulg_engine_install_lifecycle_notifications());
+    assert(mulg_controls_isolate_game_mouse_notifications());
     assert(mulg_controls_install_compat_hooks(YES, NO) == 2);
     assert(mulg_controls_install_compat_hooks(YES, NO) == 2); // Repeated installation preserves the originals.
     assert(FixtureMouse.current == connected && FixtureMouse.mice.count == 1);
@@ -55,5 +57,30 @@ int main(void) { @autoreleasepool {
     assert(FixtureMouse.current == nil);
     connected = [FixtureMouse new];
     assert(FixtureMouse.current == connected && FixtureMouse.mice.count == 1);
+    // Silver Palace's input system also gets the device from the notification's
+    // object and installs button handlers there, without looking up GCMouse.current.
+    NSNotificationCenter *center = [NSNotificationCenter new];
+    __block int native = 0, game = 0, other = 0;
+    id nativeToken = [center addObserverForName:GCMouseDidConnectNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { assert(note.object == connected); native++; }];
+    game_caller = YES;
+    id gameToken = [center addObserverForName:GCMouseDidConnectNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { if (note.object) game++; }];
+    id disconnectToken = [center addObserverForName:GCMouseDidDisconnectNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { game++; }];
+    id otherToken = [center addObserverForName:GCControllerDidConnectNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { other++; }];
+    assert(!FixtureMouse.current && !FixtureMouse.mice.count);
+    game_caller = NO;
+    for (int i = 0; i < 5; i++) [center postNotificationName:GCMouseDidConnectNotification object:connected];
+    [center postNotificationName:GCMouseDidDisconnectNotification object:connected];
+    [center postNotificationName:GCControllerDidConnectNotification object:nil];
+    printf("Physical mouse callbacks: game=%d, native=%d, other controller=%d\n", game, native, other);
+    if (game != 0 || native != 5 || other != 1) return 1;
+    assert([mulg_controls_mouse_isolation_report()[@"filteredConnections"] integerValue] == 5);
+    [center removeObserver:gameToken]; [center removeObserver:disconnectToken];
+    [center postNotificationName:GCMouseDidConnectNotification object:connected];
+    assert(native == 6 && [mulg_controls_mouse_isolation_report()[@"filteredConnections"] integerValue] == 5);
+    [center removeObserver:nativeToken]; [center removeObserver:otherToken];
     puts("PASS: wrapper sees connected and reconnected mice while game getters remain hidden");
 } }

@@ -39,6 +39,24 @@ struct RuntimeTaskRegressionTests {
         #expect(result.0 == 0, Comment(rawValue: result.1))
     }
 
+    @Test("Silver Palace touch input isolates mouse notifications from the game alone")
+    func silverPalaceMouseObservers() throws {
+        let binary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: binary) }
+        let hooks = module.deletingLastPathComponent().appendingPathComponent("engine/Sources/MulgEngineHooks")
+        let compiled = try run("/usr/bin/xcrun", ["clang", "-fobjc-arc", "-fblocks",
+            "-I", hooks.appendingPathComponent("include").path,
+            "-I", module.appendingPathComponent("Sources/MulgControlsHooks/include").path,
+            module.appendingPathComponent("Tests/HookFixtures/MouseCallerAccess.m").path,
+            hooks.appendingPathComponent("MulgSwizzle.m").path,
+            hooks.appendingPathComponent("MulgLifecycleNotifications.m").path,
+            "-framework", "AppKit", "-framework", "CoreMotion", "-framework", "GameController",
+            "-o", binary.path])
+        try #require(compiled.0 == 0, Comment(rawValue: compiled.1))
+        let result = try run(binary.path, [])
+        #expect(result.0 == 0, Comment(rawValue: result.1))
+    }
+
     @Test func cancelledSwipeTimerCannotMutateTheNextContact() throws {
         let source = try String(contentsOf: module.appendingPathComponent("Sources/MulgControls/Actions.swift"), encoding: .utf8)
         let body = try method(source, signature: "public final class SwipeAction")

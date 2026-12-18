@@ -15,12 +15,37 @@ import MulgContracts
         settings.mulg.graphics.menuCompatibility = true
         settings.resolution = ResolutionMode.native4K.rawValue
         func apply(_ recovery: Bool = false) throws {
-            try SilverPalaceResolution.prepare(root: root, settings: settings, recovery: recovery)
+            try UnrealResolution.prepare(root: root, bundleURL: home, settings: settings, recovery: recovery)
         }
         try apply()
         try apply()
         #expect(try String(contentsOf: file, encoding: .utf8).contains("r.Mobile.DesiredResY=2160"))
-        #expect(settings.targetRenderHeight == nil)
+        #expect(SilverPalaceResolution.usesEnginePreset(settings))
+        try UnrealResolution.preset.write(to: file)
+        settings.resolution = ResolutionMode.native5K.rawValue
+        try apply()
+        let migrated = try String(contentsOf: file, encoding: .utf8)
+        #expect(migrated.contains("r.SetRes=5120x2880"))
+        #expect(migrated.contains("r.BaseHeightScreenPercentage=100 2880"))
+        #expect(migrated.contains("r.CustomScreenPercentage=2880"))
+        #expect(migrated.contains("r.ShadowQuality=5"))
+        #expect(migrated.contains("r.ScreenPercentage.MinResolution=2880"))
+        #expect(migrated.contains("r.Mobile.SSAOHalfResolution=0"))
+        #expect(migrated.contains("r.Mobile.SeparateTranslucencyScreenPercentage=100"))
+        #expect(migrated.contains("r.Shadow.MaxCSMResolution=4096"))
+        #expect(migrated.contains("r.SSR.HalfResSceneColor=0"))
+        #expect(migrated.contains("r.Cartoon.Mobile.SpecialMaskShadow.HalfRes=0"))
+        let previous = migrated.components(separatedBy: "r.LocalFogVolume.HalfResolution=")[0]
+            + "; Mulg Unreal resolution end\n"
+        try Data(previous.utf8).write(to: file)
+        try apply()
+        #expect(try String(contentsOf: file, encoding: .utf8) == migrated)
+        let oldBlock = migrated.components(separatedBy: "r.ScreenPercentage.MinResolution=")[0]
+            + "; Mulg Unreal resolution end\n"
+        try Data(oldBlock.utf8).write(to: file)
+        try apply()
+        #expect(try String(contentsOf: file, encoding: .utf8) == migrated)
+        #expect(!migrated.contains("3840x2160"))
         try apply(true)
         #expect(!FileManager.default.fileExists(atPath: file.path))
         try apply()
@@ -38,5 +63,49 @@ import MulgContracts
         try apply()
         try apply(true)
         #expect(try Data(contentsOf: file) == custom)
+    }
+
+    @Test func genericUnrealProject() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let root = home.appendingPathComponent("Support/com.test.game")
+        let folder = root.appendingPathComponent("Data/Library/Example/Saved/Config/IOS")
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("Engine.ini")
+        var settings = GameSettings(bundleIdentifier: "com.test.game")
+        settings.mulg.graphics.forceRenderResolution = true
+        settings.resolution = ResolutionMode.native4K.rawValue
+        func apply(_ recovery: Bool = false) throws {
+            try UnrealResolution.prepare(root: root, bundleURL: home, settings: settings, recovery: recovery)
+        }
+        try apply()
+        #expect(!files.fileExists(atPath: file.path))
+        let command = home.appendingPathComponent("uecommandline.txt")
+        try Data(#"-project="../../../Example/Example.uproject" -game"#.utf8).write(to: command)
+        let custom = Data("[SystemSettings]\r\nr.ScreenPercentage=70".utf8)
+        try custom.write(to: file)
+        try apply()
+        try apply()
+        let active = try String(contentsOf: file, encoding: .utf8)
+        #expect(active.components(separatedBy: "r.ScreenPercentage=100").count == 2)
+        #expect(active.contains("r.DynamicRes.OperationMode=0"))
+        #expect(!active.contains("r.CustomScreenPercentage"))
+        settings.resolution = ResolutionMode.native5K.rawValue
+        try apply()
+        let changed = try String(contentsOf: file, encoding: .utf8)
+        #expect(changed.contains("r.Mobile.DesiredResY=2880"))
+        #expect(!changed.contains("3840x2160"))
+        try apply(true)
+        #expect(try Data(contentsOf: file) == custom)
+
+        try Data().write(to: file)
+        try apply()
+        try apply(true)
+        #expect(try Data(contentsOf: file).isEmpty)
+        try files.removeItem(at: file)
+        try files.createSymbolicLink(at: file, withDestinationURL: command)
+        try apply()
+        #expect(try files.destinationOfSymbolicLink(atPath: file.path) == command.path)
     }
 }

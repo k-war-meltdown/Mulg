@@ -11,7 +11,7 @@ var surfaceUpdates = 0
 @MainActor func mulg_graphics_update_render_surface(_ layer: CAMetalLayer, _ height: Int32) { surfaceUpdates += 1 }
 @MainActor func mulg_graphics_set_main_layer(_ layer: CAMetalLayer) {}
 @MainActor final class GraphicsModule {
-    var closing = false, mainLayer: CAMetalLayer?, blockedLayer: CAMetalLayer?, blocker: Int?
+    var unrealFixed = false, closing = false, mainLayer: CAMetalLayer?, blockedLayer: CAMetalLayer?, blocker: Int?
     var metalFXEnabled = true, coreOnly = false, recoverableBlocker = false, starts = 0
     static func renderSurfaceHeight(_ settings: Settings) -> Int32 { Int32(settings.targetRenderHeight ?? 0) }
     func applyForcedResolution(_ settings: Settings) {}
