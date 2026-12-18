@@ -45,7 +45,7 @@ public enum UnrealResolution {
 
     // Let Unreal derive the other mobile axis from its viewport. Keep the game's
     // cooked rendering and AA methods, tuning quality only where supported.
-    private static func block(width: Int, height: Int, silver: Bool, version: Int = 3) -> String {
+    private static func block(width: Int, height: Int, silver: Bool, version: Int = 4) -> String {
         // Silver Palace's mobile renderer has two additional height overrides
         // that take priority over the stock UE screen percentages.
         let game = silver ? """
@@ -107,6 +107,15 @@ public enum UnrealResolution {
         r.SPFogVRCS=0
 
         """ : "")
+        // Let the streamer request finer cooked mips at 4K and above. Keep
+        // the game's pool budget and eviction policy for long sessions.
+        let textures = version >= 4 && height >= 2160 ? """
+        r.Streaming.MaxEffectiveScreenSize=0
+        r.Streaming.MipBias=0
+        r.Streaming.UseAllMips=1
+        r.Streaming.Boost=1.5
+
+        """ : ""
         return start + """
         [SystemSettings]
         r.SetRes=\(width)x\(height)
@@ -120,7 +129,7 @@ public enum UnrealResolution {
         r.ScreenPercentage.Default.Mobile.Mode=0
         r.ScreenPercentage.Default=100
 
-        """ + game + effects + lighting + end
+        """ + game + effects + lighting + textures + end
     }
 
     private static let rateStart = "\n; Mulg Unreal frame rate begin\n"
@@ -229,7 +238,7 @@ public enum UnrealResolution {
             guard dimensions.count == 2, let width = Int(dimensions[0]), let height = Int(dimensions[1]),
                   (1...16384).contains(width), (1...16384).contains(height) else { return }
             let existing = start + String(body.dropFirst(restoreEmpty ? emptyMarker.count : 0)) + end
-            guard (1...3).contains(where: {
+            guard (1...4).contains(where: {
                 existing == block(width: width, height: height, silver: silver, version: $0)
             }) else { return }
             content.removeSubrange(begin.lowerBound..<finish.upperBound)
