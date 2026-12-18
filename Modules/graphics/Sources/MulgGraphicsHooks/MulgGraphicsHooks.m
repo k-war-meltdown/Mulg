@@ -2713,7 +2713,7 @@ static void mulg_compute_function_options_async(id self, SEL selector, id functi
 // Counts the pixel size of each render pass's first color attachment (depth when there is none), so the
 // render report shows what a game really draws at below its drawable. Fixed table: later sizes beyond it
 // are not counted.
-typedef struct { uint32_t width, height; _Atomic(uint64_t) passes, recent, colorDepth; } MulgPassSize;
+typedef struct { uint32_t width, height; _Atomic(uint64_t) passes, colorOnly, colorDepth, depthOnly; } MulgPassSize;
 static MulgPassSize pass_sizes[128];
 static os_unfair_lock pass_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic(uint64_t) pass_size_overflow;
@@ -2728,23 +2728,25 @@ static __thread MulgPassSize *last_pass_slot;
 // addresses per thread and retain the lock only for discovery/cache collisions.
 static __thread MulgPassSize *pass_slot_cache[64][2];
 
-static void record_pass(id<MTLTexture> texture, BOOL colorDepth) {
+static void count_pass(MulgPassSize *slot, BOOL colorDepth, BOOL depthOnly) {
+    atomic_fetch_add_explicit(&slot->passes, 1, memory_order_relaxed);
+    _Atomic(uint64_t) *category = colorDepth ? &slot->colorDepth : depthOnly ? &slot->depthOnly : &slot->colorOnly;
+    atomic_fetch_add_explicit(category, 1, memory_order_relaxed);
+}
+
+static void record_pass(id<MTLTexture> texture, BOOL colorDepth, BOOL depthOnly) {
     if (!texture) return;
     uint32_t width = (uint32_t)texture.width, height = (uint32_t)texture.height;
     MulgPassSize *last = last_pass_slot;
     if (last && last->width == width && last->height == height) {
-        atomic_fetch_add_explicit(&last->passes, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&last->recent, 1, memory_order_relaxed);
-        if (colorDepth) atomic_fetch_add_explicit(&last->colorDepth, 1, memory_order_relaxed);
+        count_pass(last, colorDepth, depthOnly);
         return;
     }
     uint32_t bucket = ((width * 0x9e3779b1U) ^ (height * 0x85ebca6bU)) >> 26;
     for (unsigned way = 0; way < 2; way++) {
         MulgPassSize *cached = pass_slot_cache[bucket][way];
         if (cached && cached->width == width && cached->height == height) {
-            atomic_fetch_add_explicit(&cached->passes, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&cached->recent, 1, memory_order_relaxed);
-            if (colorDepth) atomic_fetch_add_explicit(&cached->colorDepth, 1, memory_order_relaxed);
+            count_pass(cached, colorDepth, depthOnly);
             last_pass_slot = cached;
             return;
         }
@@ -2755,9 +2757,7 @@ static void record_pass(id<MTLTexture> texture, BOOL colorDepth) {
         BOOL occupied = atomic_load_explicit(&slot->passes, memory_order_relaxed) != 0;
         if (occupied && (slot->width != width || slot->height != height)) continue;
         if (!occupied) { slot->width = width; slot->height = height; }
-        atomic_fetch_add_explicit(&slot->passes, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&slot->recent, 1, memory_order_relaxed);
-        if (colorDepth) atomic_fetch_add_explicit(&slot->colorDepth, 1, memory_order_relaxed);
+        count_pass(slot, colorDepth, depthOnly);
         last_pass_slot = slot;
         pass_slot_cache[bucket][1] = pass_slot_cache[bucket][0];
         pass_slot_cache[bucket][0] = slot;
@@ -2803,15 +2803,13 @@ static void observe_viewport(id self, SEL cmd, MTLViewport viewport) {
     os_unfair_lock_unlock(&depthLock);
 }
 
-static void observe_depth_encoder(id encoder, MTLRenderPassDescriptor *pass, id<MTLTexture> texture) {
+static void observe_depth_encoder(id encoder, NSUInteger colors, id<MTLTexture> texture) {
     Class cls = object_getClass(encoder);
     uintptr_t unknown = 0;
     if (atomic_compare_exchange_strong(&sampledEncoderClass, &unknown, (uintptr_t)(__bridge void *)cls)) {
         mulg_swizzle_checked_owned("graphics", cls, @selector(setViewport:), (IMP)observe_viewport,
                                    NULL, @encode(void), @[@(@encode(MTLViewport))]);
     }
-    NSUInteger colors = 1;
-    while (colors < 8 && pass.colorAttachments[colors].texture) colors++;
     depthPass = (MulgDepthSample){texture.width, texture.height, 0, 0, colors, texture.pixelFormat, 0};
     depthEncoder = (uintptr_t)(__bridge void *)encoder;
 }
@@ -2831,16 +2829,63 @@ static NSArray *take_depth_samples(void) {
     return result;
 }
 
+// Keep only known effect terms from game-supplied texture labels. A match is a
+// hint, not a way to infer a shader from its dimensions or rewrite an attachment.
+static _Atomic(bool) scene_trace_enabled;
+static os_unfair_lock effectLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableOrderedSet *effectHints;
+
+static void observe_effect(id<MTLTexture> texture, NSUInteger level, BOOL depth) {
+    if (!texture || ![texture respondsToSelector:@selector(label)]) return;
+    NSString *label = texture.label;
+    if (!label.length) return;
+    static NSArray<NSString *> *terms;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        terms = @[@"shadow", @"light", @"gbuffer", @"occlusion", @"ssao", @"reflection", @"ssr",
+                  @"bloom", @"fog", @"volumetric", @"transparent", @"depth", @"motion", @"normal",
+                  @"emission", @"decal", @"distortion", @"postprocess", @"colorgrading", @"tonemap"];
+    });
+    for (NSString *term in terms) {
+        if ([label rangeOfString:term options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        NSDictionary *hint = @{@"term": term, @"depthAttachment": @(depth), @"pixelFormat": @(texture.pixelFormat),
+            @"width": @(MAX((NSUInteger)1, texture.width >> MIN(level, 31))),
+            @"height": @(MAX((NSUInteger)1, texture.height >> MIN(level, 31)))};
+        if (!os_unfair_lock_trylock(&effectLock)) return;
+        if (!effectHints) effectHints = [NSMutableOrderedSet orderedSet];
+        if (effectHints.count < 96) [effectHints addObject:hint];
+        os_unfair_lock_unlock(&effectLock);
+    }
+}
+
+static NSArray *take_effect_hints(void) {
+    os_unfair_lock_lock(&effectLock);
+    NSOrderedSet *hints = effectHints;
+    effectHints = nil;
+    os_unfair_lock_unlock(&effectLock);
+    return hints.array ?: @[];
+}
+
 static id mulg_render_encoder(id self, SEL selector, MTLRenderPassDescriptor *descriptor) {
     if (!atomic_load_explicit(&graphics_diagnostics_enabled, memory_order_relaxed))
         return ((DescriptorFactory)ORIGINAL(self, selector, mulg_render_encoder))(self, selector, descriptor);
     // The pass size count for rendering.json (renderPassSizes).
-    id<MTLTexture> texture = descriptor ? (descriptor.colorAttachments[0].texture ?: descriptor.depthAttachment.texture) : nil;
-    BOOL colorDepth = descriptor.colorAttachments[0].texture && descriptor.depthAttachment.texture;
-    record_pass(texture, colorDepth);
+    id<MTLTexture> color = nil, depth = descriptor.depthAttachment.texture;
+    BOOL trace = atomic_load_explicit(&scene_trace_enabled, memory_order_relaxed);
+    if (trace && depth) observe_effect(depth, descriptor.depthAttachment.level, YES);
+    NSUInteger colors = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        id<MTLTexture> attachment = descriptor.colorAttachments[i].texture;
+        if (!attachment) continue;
+        if (!color) color = attachment;
+        colors++;
+        if (trace) observe_effect(attachment, descriptor.colorAttachments[i].level, NO);
+        if (!depth && !trace) break;
+    }
     depthEncoder = 0;
     id encoder = ((DescriptorFactory)ORIGINAL(self, selector, mulg_render_encoder))(self, selector, descriptor);
-    if (encoder && colorDepth) observe_depth_encoder(encoder, descriptor, texture);
+    if (encoder) record_pass(color ?: depth, color && depth, !color && depth);
+    if (encoder && depth) observe_depth_encoder(encoder, colors, color ?: depth);
     if (encoder) record_scene_pass(descriptor, __builtin_return_address(0));
     return encoder;
 }
@@ -2876,20 +2921,22 @@ NSDictionary *mulg_graphics_recent_render_pass_sizes(void) {
     os_unfair_lock_lock(&pass_lock);
     for (size_t i = 0; i < sizeof pass_sizes / sizeof *pass_sizes; i++) {
         MulgPassSize *slot = &pass_sizes[i];
-        uint64_t count = atomic_exchange_explicit(&slot->recent, 0, memory_order_relaxed);
+        uint64_t color = atomic_exchange_explicit(&slot->colorOnly, 0, memory_order_relaxed);
         uint64_t depth = atomic_exchange_explicit(&slot->colorDepth, 0, memory_order_relaxed);
-        if (count) [sizes addObject:@{@"width": @(slot->width), @"height": @(slot->height), @"passes": @(count), @"colorDepthPasses": @(depth)}];
+        uint64_t depthOnly = atomic_exchange_explicit(&slot->depthOnly, 0, memory_order_relaxed);
+        uint64_t count = color + depth + depthOnly;
+        if (count) [sizes addObject:@{@"width": @(slot->width), @"height": @(slot->height), @"passes": @(count), @"colorDepthPasses": @(depth), @"depthOnlyPasses": @(depthOnly)}];
     }
     os_unfair_lock_unlock(&pass_lock);
     [sizes sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [b[@"passes"] compare:a[@"passes"]];
     }];
-    return @{@"sizes": sizes, @"depthViewports": take_depth_samples(), @"unrecordedPasses": @(atomic_exchange_explicit(&pass_size_overflow, 0, memory_order_relaxed)),
+    return @{@"sizes": sizes, @"depthViewports": take_depth_samples(), @"textureLabelHints": take_effect_hints(), @"unrecordedPasses": @(atomic_exchange_explicit(&pass_size_overflow, 0, memory_order_relaxed)),
         @"scope": @"Render attachments observed since the previous report; scene identity unverified"};
 }
 
 /// Test entry: counts one render pass into `texture`, as the encoder hook does.
-void mulg_graphics_record_pass_for_testing(id texture) { record_pass(texture, NO); }
+void mulg_graphics_record_pass_for_testing(id texture) { record_pass(texture, NO, NO); }
 
 // MARK: - Scene allocation call sites (diagnostic)
 
@@ -2903,14 +2950,13 @@ typedef struct {
     BOOL duringSceneApply, fromCameraAllocator;
 } MulgSceneAllocation;
 
-static _Atomic(bool) scene_trace_enabled;
 static os_unfair_lock scene_trace_lock = OS_UNFAIR_LOCK_INIT;
 static MulgSceneAllocation scene_allocations[MulgSceneSampleLimit];
 static size_t scene_allocation_count;
 static struct {
     const void *caller;
-    NSUInteger colorFormat, depthFormat, sampleCount;
-} native_color_depth_passes[8];
+    NSUInteger colorFormat, depthFormat, sampleCount, width, height;
+} native_color_depth_passes[32];
 static size_t native_color_depth_pass_count;
 static uint64_t scene_trace_generation;
 static uint64_t scene_trace_revision;
@@ -2962,7 +3008,9 @@ static void record_scene_pass(MTLRenderPassDescriptor *descriptor, const void *c
     id<MTLTexture> colorTexture = color.texture;
     if (!colorTexture || color.level != 0) return;
     MulgSceneAllocationTag *tag = objc_getAssociatedObject(colorTexture, &sceneAllocationKey);
-    BOOL nativeSize = colorTexture.width == 2880 && colorTexture.height == 1800;
+    MulgForcedSize target = mulg_graphics_forced_target();
+    BOOL nativeSize = mulg_graphics_forced_resolution_enabled() && target.width > 0 && target.height > 0 &&
+        colorTexture.width == (NSUInteger)target.width && colorTexture.height == (NSUInteger)target.height;
     if (!tag && !nativeSize) return;
     // The report records whether a sampled allocation has ever been used with
     // matching depth. Once established, repeated uses need no depth inspection
@@ -2992,12 +3040,14 @@ static void record_scene_pass(MTLRenderPassDescriptor *descriptor, const void *c
         size_t i = 0;
         for (; i < native_color_depth_pass_count; i++) {
             if (native_color_depth_passes[i].caller == caller &&
+                native_color_depth_passes[i].width == (NSUInteger)target.width &&
+                native_color_depth_passes[i].height == (NSUInteger)target.height &&
                 native_color_depth_passes[i].colorFormat == colorFormat &&
                 native_color_depth_passes[i].depthFormat == depthFormat &&
                 native_color_depth_passes[i].sampleCount == sampleCount) break;
         }
         if (i == native_color_depth_pass_count && i < sizeof native_color_depth_passes / sizeof *native_color_depth_passes) {
-            native_color_depth_passes[i] = (__typeof__(*native_color_depth_passes)){caller, colorFormat, depthFormat, sampleCount};
+            native_color_depth_passes[i] = (__typeof__(*native_color_depth_passes)){caller, colorFormat, depthFormat, sampleCount, target.width, target.height};
             native_color_depth_pass_count++;
             scene_trace_revision++;
         }
@@ -3114,13 +3164,14 @@ NSDictionary *mulg_graphics_scene_trace(void) {
             image = [NSString stringWithUTF8String:info.dli_fname].lastPathComponent;
             offset = [NSString stringWithFormat:@"0x%llx", (unsigned long long)((uintptr_t)caller - (uintptr_t)info.dli_fbase)];
         }
-        [passRows addObject:@{@"colorPixelFormat": @(nativePasses[i].colorFormat),
+        [passRows addObject:@{@"width": @(nativePasses[i].width), @"height": @(nativePasses[i].height),
+            @"colorPixelFormat": @(nativePasses[i].colorFormat),
             @"depthPixelFormat": @(nativePasses[i].depthFormat), @"sampleCount": @(nativePasses[i].sampleCount),
             @"image": image ?: NSNull.null, @"returnOffset": offset ?: NSNull.null}];
     }
     NSDictionary *report = @{@"scope": @"Game-owned Metal device allocations; heap targets and existing textures may be absent",
         @"sampleLimit": @(MulgSceneSampleLimit), @"samples": rows,
-        @"colorDepthPassesAt2880x1800": passRows};
+        @"colorDepthPassesAtForcedSize": passRows};
     os_unfair_lock_lock(&scene_trace_lock);
     if (scene_trace_revision == revision) {
         scene_cached_report = report;
