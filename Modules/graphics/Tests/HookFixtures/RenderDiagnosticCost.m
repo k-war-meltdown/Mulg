@@ -13,7 +13,8 @@ void mulg_engine_frame_presented_in_context(id context) {}
 #undef MTLCopyAllDevices
 
 @interface CostTexture : NSObject
-@property NSUInteger width, height, sampleCount;
+@property NSUInteger width, height, sampleCount, pixelFormat;
+@property(copy) NSString *label;
 @end
 @implementation CostTexture
 @end
@@ -32,12 +33,12 @@ int main(void) { @autoreleasepool {
     CostTexture *scene = [CostTexture new], *half = [CostTexture new];
     scene.width = 4092; scene.height = 2160;
     half.width = 2046; half.height = 1080;
-    record_pass((id)scene, YES); record_pass((id)half, NO);
+    record_pass((id)scene, YES, NO); record_pass((id)half, NO, NO);
     // Alternating known sizes must not acquire the discovery lock again.
     // A regression terminates this fixture, rather than hanging the test runner.
     alarm(3);
     os_unfair_lock_lock(&pass_lock);
-    for (int i = 0; i < 1000; i++) { record_pass((id)scene, YES); record_pass((id)half, NO); }
+    for (int i = 0; i < 1000; i++) { record_pass((id)scene, YES, NO); record_pass((id)half, NO, NO); }
     os_unfair_lock_unlock(&pass_lock);
     alarm(0);
     NSArray *counts = mulg_graphics_render_pass_sizes();
@@ -45,7 +46,7 @@ int main(void) { @autoreleasepool {
     assert([counts containsObject:@"2046x1080: 1001 passes"]);
     // Independent render threads discover/cache the same immutable slots.
     dispatch_apply(100, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t i) {
-        record_pass((id)scene, YES); record_pass((id)half, NO);
+        record_pass((id)scene, YES, NO); record_pass((id)half, NO, NO);
     });
     counts = mulg_graphics_render_pass_sizes();
     assert([counts containsObject:@"4092x2160: 1101 passes"]);
@@ -88,5 +89,23 @@ int main(void) { @autoreleasepool {
     uint64_t revision = scene_trace_revision;
     record_scene_pass(descriptor, NULL);
     assert(scene_trace_revision == revision);
+    mulg_graphics_set_forced_resolution(YES, 3840, 2160);
+    scene.width = 3840;
+    descriptor.depthAttachment.texture = (id)scene;
+    record_scene_pass(descriptor, NULL);
+    NSArray *pairs = mulg_graphics_scene_trace()[@"colorDepthPassesAtForcedSize"];
+    assert(pairs.count == 1 && [pairs[0][@"width"] intValue] == 3840);
+    mulg_graphics_recent_render_pass_sizes();
+    mulg_graphics_set_diagnostics_enabled(YES);
+    half.label = @"_MainLightShadowmapTexture";
+    pass.colorAttachments[0].texture = nil;
+    pass.depthAttachment.texture = (id)half;
+    assert([buffer renderCommandEncoderWithDescriptor:pass]);
+    pass.colorAttachments[1].texture = (id)half;
+    assert([buffer renderCommandEncoderWithDescriptor:pass]);
+    NSDictionary *report = mulg_graphics_recent_render_pass_sizes();
+    assert([[report[@"textureLabelHints"] valueForKey:@"term"] containsObject:@"shadow"]);
+    NSDictionary *row = [report[@"sizes"] firstObject];
+    assert([row[@"depthOnlyPasses"] intValue] == 1 && [row[@"colorDepthPasses"] intValue] == 1);
     mulg_graphics_set_scene_trace_enabled(NO);
 } return 0; }
