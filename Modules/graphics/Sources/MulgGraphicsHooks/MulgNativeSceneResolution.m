@@ -3,6 +3,8 @@
 #import "MulgNativeSceneResolution.h"
 #include "../../../engine/Sources/MulgEngineHooks/MulgUnityCallPair.h"
 #include <dlfcn.h>
+#include <mach/mach_vm.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -194,11 +196,39 @@ static BOOL typed_signature(void *method, BOOL isStatic, int result, unsigned in
         type = api.paramType(method, i);
         if (!type || api.byRef(type) || api.type(type) != parameter) return NO;
     }
-    return YES;
+    return !mulg_unity_waits_for_handler(method);
 }
 
 static BOOL signature(void *method, BOOL isStatic, int result, unsigned int arguments) {
     return typed_signature(method, isStatic, result, arguments, TypeFloat);
+}
+
+// Some IL2CPP players leave a typed property in the metadata but replace its
+// implementation with a loop waiting for a managed handler. Calling it from
+// the main thread prevents that handler from ever loading. Check only the
+// accessor entry at discovery, never invoke the predicate or modify game code.
+BOOL mulg_unity_waits_for_handler(const void *method) {
+#if defined(__arm64__)
+    // MethodInfo begins with methodPointer in these players. Read through
+    // Mach so missing or opaque metadata cannot fault the main thread.
+    uintptr_t entry = 0;
+    mach_vm_size_t copied = 0;
+    uint32_t code[16];
+    if (!method || mach_vm_read_overwrite(mach_task_self(), (uintptr_t)method, sizeof entry,
+            (uintptr_t)&entry, &copied) != KERN_SUCCESS || copied != sizeof entry || !entry || (entry & 3)) return NO;
+    if (mach_vm_read_overwrite(mach_task_self(), entry, sizeof code, (uintptr_t)code,
+            &copied) != KERN_SUCCESS || copied != sizeof code) return NO;
+    for (size_t i = 0; i + 6 < sizeof code / sizeof *code; ++i) {
+        const uint32_t *p = code + i;
+        if (p[0] == 0xd65f03c0 || (p[0] & 0xfc000000) == 0x14000000) break; // RET or tail call
+        // MOV W0,#id; MOV X1,#0; BL check; CBZ W0,back to MOV;
+        // same two arguments for BL lookup. No fallback on a missing handler.
+        if ((p[0] & 0xffe0001f) == 0x52800000 && p[1] == 0xd2800001 &&
+            (p[2] & 0xfc000000) == 0x94000000 && p[3] == 0x34ffffa0 &&
+            p[4] == p[0] && p[5] == p[1] && (p[6] & 0xfc000000) == 0x94000000) return YES;
+    }
+#endif
+    return NO;
 }
 
 static void *inherited_method(void *klass, const char *name, int count) {
@@ -466,7 +496,8 @@ static MulgNativeSceneState discover(Capability *capability, SceneMode mode) {
                 const void *type = api.returnType(getter);
                 int result = type ? api.type(type) : -1;
                 if (type && !api.byRef(type) && (api.flags(getter, &impl) & MethodStatic)
-                    && (result == TypeClass || result == TypeObject || result == TypeGeneric))
+                    && (result == TypeClass || result == TypeObject || result == TypeGeneric)
+                    && !mulg_unity_waits_for_handler(getter))
                     interfaces.getter = getter;
             }
             // Optional. A value-type signature alone could be a struct with a

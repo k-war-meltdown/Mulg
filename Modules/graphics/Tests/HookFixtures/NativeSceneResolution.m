@@ -17,7 +17,7 @@ static unsigned int writes;
 static void *handles[8];
 static int graphicsClass, buffersClass, pipelineClass, assembly;
 static const int floatType = TypeFloat, voidType = TypeVoid, classType = TypeClass, intType = 8;
-typedef struct { int id; const int *result; uint32_t count, flags; } FakeMethod;
+typedef struct { uintptr_t id; const int *result; uint32_t count, flags; } FakeMethod;
 static int qualityClass, enumClass, tier;
 typedef struct { bool active, alive; int32_t shadows, size, kind; } FakeLight;
 static FakeMethod aliveLight = {25}, activeLight = {26}, lightShadows = {27}, lightSize = {28}, setLightSize = {29}, lightKind = {30};
@@ -247,6 +247,29 @@ int main(void) { @autoreleasepool {
     second = (Pipeline){1, 512, 0};
     width = height = 1;
     mulg_native_scene_effect_target(3840, 2160);
+#if defined(__arm64__)
+    // A renderer can advertise the correct typed setter yet spin forever
+    // waiting for an unavailable handler. Never call it, and keep siblings,
+    // scene scale, and restoration working at both fixed output sizes.
+    uint32_t stub[16] = {0xa9be4ff4, 0xa9017bfd, 0x910043fd, 0xaa0103f3, 0xaa0003f4,
+        0x52814c00, 0xd2800001, 0x94046190, 0x34ffffa0, 0x52814c00, 0xd2800001, 0x940461c6};
+    setMain.id = (uintptr_t)stub;
+    assert(mulg_unity_waits_for_handler(&setMain));
+    stub[8] = 0x340000a0; // forward branch to a working fallback
+    assert(!mulg_unity_waits_for_handler(&setMain));
+    stub[8] = 0x34ffffa0;
+    first.scale = 0.75f;
+    for (int height = 2160; height <= 2880; height += 720) {
+        mulg_native_scene_effect_target(height == 2160 ? 3840 : 5120, height);
+        assert(mulg_native_scene_update(YES) == MulgNativeSceneApplied);
+        assert(first.scale == 1 && first.main == 1024 && first.extra == (height == 2160 ? 4096 : 8192));
+        assert(mulg_native_scene_update(NO) == MulgNativeSceneRestored);
+        assert(first.scale == 0.75f && first.main == 1024 && first.extra == 2048);
+    }
+    first.scale = 1;
+    setMain.id = 8;
+    mulg_native_scene_effect_target(3840, 2160);
+#endif
     assert(mulg_native_scene_update(YES) == MulgNativeSceneApplied);
     assert(first.main == 4096 && first.extra == 4096);
     before = writes;

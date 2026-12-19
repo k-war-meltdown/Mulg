@@ -53,6 +53,7 @@ public final class GraphicsModule: GameModule {
     private weak var context: ModuleContext?
     private var unrealFixed = false
     private var unrealPacer = false
+    private var unityEffectsReady = false
     private var installedHooks: MulgGraphicsHook = []
     public private(set) var coreOnly = false
     /// Modules that currently want `FramePresented` events (the performance overlay, latency).
@@ -819,14 +820,21 @@ extension GraphicsModule {
             let gameUpscaling: Bool
             if case .gameUsesOwnMetalFX? = self.blocker { gameUpscaling = true } else { gameUpscaling = false }
             let unityPlayer = self.unityPlayerHookClaimed || mulg_graphics_is_unity_engine() || mulg_graphics_unity_resolution_active()
-            let effects = enabled && !self.metalFXEnabled && !gameUpscaling && target.width > 1 && target.height > 1
+            // Keep the output and scene-scale requests immediate. Unity can
+            // publish an asset before the player finishes loading its handlers.
+            // Only a later maintenance tick after rendering starts may opt in.
+            if !self.unityEffectsReady && output == nil && mulg_graphics_has_game_drawable() {
+                self.unityEffectsReady = true
+            }
+            let rendering = enabled && !self.metalFXEnabled && !gameUpscaling && target.width > 1 && target.height > 1
                 && (unityPlayer || self.nativeScene.managesScene || !self.unityRenderScaleUnavailable)
+            let effects = self.unityEffectsReady && rendering
             // A quality change can replace the active pipeline and its lighting values.
             // Discover the new asset after Unity has applied the selected quality.
             if effects && !self.unityRenderScaleUnavailable {
                 mulg_graphics_unity_quality_apply(self.context?.settings.mulg.graphics.unityHighestQuality == true)
             }
-            let track = effects && unityPlayer
+            let track = rendering && unityPlayer
             mulg_graphics_unity_graph(track ? target.width : 0, track ? target.height : 0)
             mulg_native_scene_effect_target(effects ? target.width : 0, effects ? target.height : 0)
             if !effects || (!nativeRequested && self.nativeScene.managesScene) {
@@ -893,7 +901,9 @@ extension GraphicsModule {
             case .installed:
                 if let context = self.context {
                     context.logger(for: self.id).notice("Forced resolution through Unity's Screen.SetResolution")
-                    self.applyForcedResolution(context.settings)
+                    // The initial caller is already applying this request.
+                    // Only a deferred registration needs to restart it.
+                    if attempts > 1 { self.applyForcedResolution(context.settings) }
                 }
                 return true
             case .waiting:
