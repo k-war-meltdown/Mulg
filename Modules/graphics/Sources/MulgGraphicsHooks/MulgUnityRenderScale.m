@@ -123,7 +123,7 @@ static bool resolve_il2cpp(void) {
 static void *find_method(void *klass, const char *name, int arguments) {
     for (int depth = 0; klass && depth < 16; depth++, klass = il2cpp.parent(klass)) {
         void *found = il2cpp.method(klass, name, arguments);
-        if (found) return found;
+        if (found) return mulg_unity_waits_for_handler(found) ? NULL : found;
     }
     return NULL;
 }
@@ -276,6 +276,7 @@ static void find_statics(void *domain, bool diagnostics) {
         if (settings) {
             void *getter = il2cpp.method(settings, "get_currentRenderPipeline", 0);
             pipeline_getter = getter ?: il2cpp.method(settings, "get_renderPipelineAsset", 0);
+            if (mulg_unity_waits_for_handler(pipeline_getter)) pipeline_getter = NULL;
         }
         void *buffers = buffer_looked_up ? NULL : il2cpp.class_from_name(image, "UnityEngine", "ScalableBufferManager");
         if (buffers) {
@@ -291,6 +292,7 @@ static void find_statics(void *domain, bool diagnostics) {
             quality_names = il2cpp.method(quality, "get_names", 0);
             quality_get = il2cpp.method(quality, "GetQualityLevel", 0);
             quality_set = il2cpp.method(quality, "SetQualityLevel", 2);
+            if (mulg_unity_waits_for_handler(quality_set)) quality_set = NULL;
         }
         if (pipeline_getter && buffer_looked_up && (!diagnostics || camera_all) && quality_looked_up) return;
     }

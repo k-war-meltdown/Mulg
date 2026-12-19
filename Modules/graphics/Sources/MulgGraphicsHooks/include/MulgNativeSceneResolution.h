@@ -13,6 +13,9 @@ typedef NS_ENUM(NSInteger, MulgNativeSceneState) {
     MulgNativeScenePresetStaged = 7,
 };
 
+/// A managed entry that spins on a missing handler must not run on the game thread.
+BOOL mulg_unity_waits_for_handler(const void * _Nullable method);
+
 /// Main-thread engine API adapters. Probe only inspects metadata and reads engine state.
 /// Adapters use engine methods and make no direct writes to GPU resources, camera state or game files.
 /// Configure optional Unity lighting and shadow controls before reconciling native scene ownership.
