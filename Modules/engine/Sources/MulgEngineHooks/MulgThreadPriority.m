@@ -59,6 +59,8 @@ static bool has_prefix(const char *name, const char *prefix) {
 
 MulgEngineThreadRole mulg_engine_thread_role(const char *name) {
     if (name == NULL) return MulgEngineThreadRoleNone;
+    // UE titles can run the game loop on a separate named thread. Exclude helpers.
+    if (strcmp(name, "GameThread") == 0) return MulgEngineThreadRoleRender;
     // Unity: "UnityGfxDeviceWorker" and "UnityMultiRenderingThread"; Unreal: "RenderThread 1",
     // "RHIThread", "RHISubmissionThread". An engine's render threads hand work to each other, so
     // they are raised together: raising one alone changes the order they ran in (Genshin crashed

@@ -6,6 +6,21 @@ import QuartzCore
 
 @Suite("Presented-frame batching")
 struct FrameBatchTests {
+    @Test func stableUnrealReportsStillFollowChangesAndLiveMeasurements() {
+        let layer = CAMetalLayer()
+        func surface(_ width: Int) -> GraphicsModule.RenderReportSurface {
+            .init(layer: ObjectIdentifier(layer), pixels: CGSize(width: width, height: 2160),
+                  bounds: CGSize(width: 1920, height: 1080), scale: 2)
+        }
+        let stable = surface(3840)
+        #expect(GraphicsModule.renderReportDue(elapsed: .seconds(1), previous: nil, idle: stable))
+        #expect(!GraphicsModule.renderReportDue(elapsed: .milliseconds(999), previous: stable, idle: nil))
+        #expect(GraphicsModule.renderReportDue(elapsed: .seconds(1), previous: stable, idle: nil))
+        #expect(GraphicsModule.renderReportDue(elapsed: .seconds(1), previous: stable, idle: surface(4096)))
+        #expect(!GraphicsModule.renderReportDue(elapsed: .seconds(29), previous: stable, idle: stable))
+        #expect(GraphicsModule.renderReportDue(elapsed: .seconds(30), previous: stable, idle: stable))
+    }
+
     @Test func unorderedCompletionsDrainChronologicallyAndIgnoreInvalidTimes() {
         let wakes = Mutex(0)
         let interceptor = GraphicsInterceptor { if case .framesPresented = $0 { wakes.withLock { $0 += 1 } } }

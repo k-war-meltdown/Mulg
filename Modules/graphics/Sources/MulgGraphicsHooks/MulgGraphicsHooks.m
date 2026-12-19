@@ -1033,7 +1033,7 @@ static void jit_reset(void) {
 static BOOL same_pacing(MulgGraphicsConfig a, MulgGraphicsConfig b) {
     return a.refreshesPerFrame == b.refreshesPerFrame
         && a.refreshPeriod == b.refreshPeriod && a.variableRefresh == b.variableRefresh
-        && a.vsyncDisabled == b.vsyncDisabled;
+        && a.vsyncDisabled == b.vsyncDisabled && a.unrealPacing == b.unrealPacing;
 }
 
 static BOOL same_timing(MulgGraphicsConfig a, MulgGraphicsConfig b) {
@@ -1162,6 +1162,10 @@ static MulgFrameTiming *watch_frame(id shown, MulgGraphicsConfig config, id<MTLC
 @end
 
 static void mark_jit_frame(id owner, id drawable) {
+    id context = mulg_engine_frame_start_context();
+    // A standalone UE submission has no display-link owner and no JIT wait.
+    // It still goes through the normal Metal cap and presentation reporting.
+    if (!context && mulg_graphics_current_config().unrealPacing) return;
     // Counted before it can be attached anywhere, so jit_frames_live() never misses it.
     atomic_fetch_add_explicit(&mulg_live_jit_frames, 1, memory_order_seq_cst);
     MulgJITFrame *frame = [MulgJITFrame new];
@@ -1170,7 +1174,7 @@ static void mark_jit_frame(id owner, id drawable) {
     os_unfair_lock_lock(&jit_lock);
     frame->_generation = jit.generation;
     os_unfair_lock_unlock(&jit_lock);
-    frame->_context = mulg_engine_frame_start_context();
+    frame->_context = context;
     frame->_surface = atomic_load(&mulg_main_address);
     @synchronized (mulg_lock(owner)) {
         objc_setAssociatedObject(owner, &kJITFrameKey, frame, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1222,7 +1226,7 @@ static void mulg_buffer_present_after_duration(id self, SEL selector, id drawabl
 // A second duration can round up to another refresh, even after CPU pacing
 // at or above the display rate. With Vsync on, keep the pacer's half-refresh
 // margin for integer ratios as well as its alternating fractional cadence.
-// Callers only relax synthesized unlock minima, never the game's own target.
+// The UE high-rate path can also own a duration matching its exact target.
 static BOOL paced_unlock(MulgGraphicsConfig config, CFTimeInterval minimum) {
     double ticks = config.refreshesPerFrame;
     // FrameLimiter uses zero when Vsync itself paces at the display rate.
@@ -1330,6 +1334,20 @@ static void hold_present(id buffer, MulgBufferPresent *request) {
     int orphaned = 0;
     os_unfair_lock_lock(&present_slots_lock);
     request.order = ++present_next_order;
+    // The usual UE render loop has one present between two commits. With
+    // no occupied slots there is nothing to reap or rehash. Keep weak
+    // ownership so abandoning a command buffer still releases its drawable.
+    if (atomic_load_explicit(&pending_presents, memory_order_acquire) == 0) {
+        uintptr_t key = address(buffer);
+        present_slot_buffers[0] = buffer;
+        present_slot_addresses[0] = key;
+        present_slot_requests[0] = request;
+        present_slot_order[0] = request.order;
+        atomic_store_explicit(&present_slot_mask, present_address_bit(key), memory_order_release);
+        atomic_fetch_add(&pending_presents, 1);
+        os_unfair_lock_unlock(&present_slots_lock);
+        return;
+    }
     for (int i = 0; i < kPresentSlots; i++) {
         // Empty slots have no weak owner. Avoid a runtime weak load for every
         // spare slot on every frame, but still reap all abandoned requests.
@@ -1368,8 +1386,10 @@ static void hold_present(id buffer, MulgBufferPresent *request) {
     }
 }
 
-/// The presents waiting on `buffer`, in the order they were made; nil when there are none.
-static NSArray<MulgBufferPresent *> *take_presents(id buffer) {
+/// Transfer the common single present directly to the committing stack. Only
+/// multiple presents need an ordered collection, including overflow entries.
+static NSArray<MulgBufferPresent *> *take_presents(id buffer, MulgBufferPresent *__strong *single) {
+    *single = nil;
     if (!buffer || atomic_load_explicit(&pending_presents, memory_order_acquire) == 0) return nil;
     uintptr_t key = address(buffer);
     // Overflow requests are owned by their buffers rather than indexed here.
@@ -1380,6 +1400,19 @@ static NSArray<MulgBufferPresent *> *take_presents(id buffer) {
     uint64_t order[kPresentSlots];
     int count = 0;
     os_unfair_lock_lock(&present_slots_lock);
+    // Never trust the raw address alone. A game can drop a buffer and the
+    // driver can reuse its address before the next drawable acquisition.
+    if (present_slot_addresses[0] == key && atomic_load(&pending_presents) == 1
+        && present_slot_buffers[0] == buffer) {
+        *single = present_slot_requests[0];
+        present_slot_requests[0] = nil;
+        present_slot_buffers[0] = nil;
+        present_slot_addresses[0] = 0;
+        atomic_store_explicit(&present_slot_mask, 0, memory_order_release);
+        atomic_fetch_sub(&pending_presents, 1);
+        os_unfair_lock_unlock(&present_slots_lock);
+        return nil;
+    }
     for (int i = 0; i < kPresentSlots; i++) {
         if (present_slot_addresses[i] != key) continue;
         if (present_slot_buffers[i] != buffer) continue;
@@ -1414,6 +1447,10 @@ static NSArray<MulgBufferPresent *> *take_presents(id buffer) {
     int total = count + (int)overflow.count;
     if (total == 0) return nil;
     atomic_fetch_sub(&pending_presents, total);
+    if (total == 1) {
+        *single = count ? found[0] : overflow.firstObject;
+        return nil;
+    }
     NSArray<MulgBufferPresent *> *requests = [NSArray arrayWithObjects:found count:(NSUInteger)count];
     if (!overflow.count) return requests;
     // A full table can overflow, then gain a free slot before this buffer's next
@@ -1450,8 +1487,9 @@ static void native_commit(id buffer, SEL selector, Commit commit, NSArray *stale
 static void graph_commit(id buffer);
 static void mulg_buffer_commit(id self, SEL _cmd) {
     graph_commit(self);
-    NSArray<MulgBufferPresent *> *requests = take_presents(self);
-    if (!requests) {
+    __attribute__((objc_precise_lifetime)) MulgBufferPresent *single = nil;
+    NSArray<MulgBufferPresent *> *requests = take_presents(self, &single);
+    if (!single && !requests) {
         native_commit(self, _cmd, (Commit)ORIGINAL(self, _cmd, mulg_buffer_commit), nil);
         jit_presented(self); // A partially hooked buffer can still carry a frame.
         return;
@@ -1464,7 +1502,9 @@ static void mulg_buffer_commit(id self, SEL _cmd) {
     __attribute__((objc_precise_lifetime)) NSMutableArray *stale = nil;
     pthread_override_t priority = NULL;
     @try {
-    for (MulgBufferPresent *request in requests) {
+    NSUInteger count = single ? 1 : requests.count;
+    for (NSUInteger i = 0; i < count; i++) {
+        MulgBufferPresent *request = single ?: requests[i];
         id drawable = request.drawable;
         if (request.acquisition != objc_getAssociatedObject(drawable, &kAcquisitionKey)) {
             if (!request.deferred) {
@@ -1514,7 +1554,7 @@ static id intercept(id<MTLCommandBuffer> buffer, id drawable, MulgBufferPresent 
         result = upscale(drawable, buffer);
         if (result == nil) return nil;
     }
-    if (!mulg_in_own_submission) {
+    if (!mulg_in_own_submission && (!config.unrealPacing || !request || request.frameContext)) {
         uintptr_t surface = atomic_load(&mulg_main_address);
         if (surface && address(physical_layer(result)) == surface) {
             if (request) request.frameSurface = surface;
@@ -1546,9 +1586,11 @@ static void schedule_buffer_present(id self, SEL selector, id drawable, CFTimeIn
         request.drawable = drawable;
         request.acquisition = objc_getAssociatedObject(drawable, &kAcquisitionKey);
         request.frameContext = mulg_engine_frame_start_context();
-        os_unfair_lock_lock(&jit_lock);
-        request.jitGeneration = jit.generation;
-        os_unfair_lock_unlock(&jit_lock);
+        if (request.frameContext || !mulg_graphics_current_config().unrealPacing) {
+            os_unfair_lock_lock(&jit_lock);
+            request.jitGeneration = jit.generation;
+            os_unfair_lock_unlock(&jit_lock);
+        }
         request.selector = selector; request.value = value; request.deferred = source;
     }
     // Publish a fully initialized request before the driver can schedule it.
@@ -1644,12 +1686,19 @@ static CFTimeInterval pace_frame(id drawable, CFTimeInterval value, BOOL atTime,
     MulgGraphicsConfig config = snapshot.config;
     unsigned generation = snapshot.timing;
     CFTimeInterval minimum = presentingDrawable && !atTime && value > 0 ? mulg_graphics_unlocked_duration(value) : value;
+    // Applying a matching UE minimum on top of the fixed-display rhythm
+    // rounds every fractional interval up to the next whole refresh. Let
+    // a single limiter handle the main layer, including native refresh.
+    BOOL sameUnrealCap = config.unrealPacing && presentingDrawable && !atTime && !config.vsyncDisabled
+        && !config.variableRefresh && minimum > 0
+        && fabs(minimum - atomic_load_explicit(&unlocked_frame_duration, memory_order_relaxed)) < 1e-9;
+    BOOL ownsMinimum = (minimum < value || sameUnrealCap) && paced_unlock(config, minimum);
     // Never sleep on the driver's thread. Drop only the extra unlock-generated
     // hold when the main drawable's commit used this same CPU pacing policy.
     if (presentingDrawable && config.vsyncDisabled) {
         NSNumber *classic = objc_getAssociatedObject(drawable, &kClassicPresentKey);
         if (classic) {
-            if (minimum < value && paced_unlock(config, minimum)
+            if (ownsMinimum
                 && classic.unsignedIntValue == generation && is_main_drawable(drawable)) return 0;
             return minimum;
         }
@@ -1657,14 +1706,13 @@ static CFTimeInterval pace_frame(id drawable, CFTimeInterval value, BOOL atTime,
     if (config.refreshesPerFrame <= 0) {
         // At native fixed refresh, allow the next scanout without enabling a
         // second limiter. Unmatched unlock targets and game holds stay intact.
-        if (minimum < value && paced_unlock(config, minimum) && is_main_drawable(drawable))
+        if (ownsMinimum && is_main_drawable(drawable))
             return config.refreshPeriod / 2;
         return minimum;
     }
     uintptr_t layer = atomic_load(&mulg_main_address);
     if (!layer || address(physical_layer(drawable)) != layer) return minimum;
-    // Use this same timing snapshot to relax a synthesized minimum and select its hold.
-    value = minimum < value && paced_unlock(config, minimum) ? 0 : minimum;
+    value = ownsMinimum ? 0 : minimum;
     CFTimeInterval now = CACurrentMediaTime();
     double period = config.refreshPeriod;
     os_unfair_lock_lock(&rhythm_lock);

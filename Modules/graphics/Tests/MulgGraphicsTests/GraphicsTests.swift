@@ -95,6 +95,14 @@ struct BatterySaverPresetTests {
 
 @Suite("Frame limiter (§6.1, §13.1)")
 struct FrameLimiterTests {
+    @Test func unrealPacerKeepsPresentCapWithoutStallingSubmission() {
+        for hz in [48, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360] {
+            #expect(FrameLimiter.unrealPacing(pacer: true, enabled: true, refreshRate: hz, target: 120) == (hz > 60))
+            #expect(!FrameLimiter.unrealPacing(pacer: true, enabled: true, refreshRate: hz, target: 60))
+            #expect(!FrameLimiter.unrealPacing(pacer: false, enabled: true, refreshRate: hz, target: 120))
+            #expect(!FrameLimiter.unrealPacing(pacer: true, enabled: false, refreshRate: hz, target: 120))
+        }
+    }
     @Test("Low-refresh displays retain their actual scanout period", arguments: [24, 30, 48, 50, 60, 120, 144])
     func actualRefresh(rate: Int) {
         #expect(FrameLimiter.refreshRate(rate) == Double(rate))

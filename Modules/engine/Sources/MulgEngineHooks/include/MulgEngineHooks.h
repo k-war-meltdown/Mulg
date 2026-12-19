@@ -223,6 +223,10 @@ typedef NS_ENUM(NSInteger, MulgEngineThreadRole) {
 };
 MulgEngineThreadRole mulg_engine_thread_role(const char *_Nullable name);
 void mulg_engine_set_thread_priorities(BOOL enabled);
+/// Scope QoS to the lifetime of the visible Unreal game loop, including unnamed NSThreads.
+BOOL mulg_engine_install_unreal_game_thread(void);
+void mulg_engine_unreal_game_visible(BOOL visible);
+void mulg_engine_unreal_game_priority(BOOL enabled);
 unsigned mulg_engine_prioritized_thread_count(void);
 /// Raised workers allowed for `fastCores` (fast cores - 2, at least 0); -1 when unknown (no limit).
 int mulg_engine_worker_budget(int fastCores);

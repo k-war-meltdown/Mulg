@@ -416,6 +416,73 @@ struct MetalKitRateLifetimeTests {
             - (void)tick { self.ticks++; }
             - (void)tickWithLink:(FixtureLink *)link {}
             @end
+            @interface FIOSFramePacer : NSObject
+            @property int ticks;
+            @property BOOL hadContext;
+            @property(nonatomic, weak) FixtureLink *lastLink;
+            @end
+            @implementation FIOSFramePacer
+            - (void)signal:(FixtureLink *)link {
+                self.ticks++;
+                self.lastLink = link;
+                self.hadContext = mulg_engine_frame_start_context() != nil;
+            }
+            @end
+            static void check_unreal_pacer(void) {
+                gameCode = YES;
+                FIOSFramePacer *pacer = [FIOSFramePacer new];
+                MulgDisplayConfig config = { .uncapFrameRate = 1, .capAtTarget = 1,
+                    .targetFramesPerSecond = 120, .fixedRefreshRate = 180 };
+                mulg_display_configure(config);
+                FixtureLink *link = [FixtureLink displayLinkWithTarget:pacer selector:@selector(signal:)];
+                link.preferredFramesPerSecond = 60;
+                assert(link.preferredFrameRateRange.minimum == 120);
+                assert(link.preferredFrameRateRange.preferred == 180);
+                assert(!objc_getAssociatedObject(link, &kCadenceKey));
+                [(MulgFrameStartTarget *)link.target tick:link];
+                assert(pacer.ticks == 1 && pacer.hadContext && pacer.lastLink == link);
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    for (int i = 0; i < 180; i++) {
+                        link.timestamp = 1000.0 + i / 180.0;
+                        [(MulgFrameStartTarget *)link.target tick:link];
+                        assert(!pacer.hadContext);
+                    }
+                    dispatch_semaphore_signal(done);
+                });
+                assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)));
+                assert(pacer.ticks == 181 && pacer.lastLink == link);
+                // Reconfigure an existing link as the window crosses screens.
+                // A zero fixed rate denotes variable refresh.
+                const int rates[][3] = {{0, 90, 90}, {75, 75, 75}, {90, 72, 90},
+                    {120, 116, 120}, {144, 120, 144}, {165, 120, 165}, {240, 120, 120},
+                    {360, 144, 180}, {500, 120, 125}};
+                for (int i = 0; i < sizeof rates / sizeof *rates; i++) {
+                    config.fixedRefreshRate = rates[i][0];
+                    config.targetFramesPerSecond = rates[i][1];
+                    mulg_display_configure(config);
+                    mulg_display_set_background_throttle(0);
+                    assert(link.preferredFrameRateRange.minimum == rates[i][1]);
+                    assert(link.preferredFrameRateRange.preferred == rates[i][2]);
+                }
+                mulg_display_set_background_throttle(5);
+                assert(link.preferredFrameRateRange.preferred == 5);
+                MulgUnrealPacerState *pacing = objc_getAssociatedObject(link, &kUnrealPacerKey);
+                assert(!atomic_load(&pacing->_unlocked));
+                link.preferredFramesPerSecond = 30;
+                config.fixedRefreshRate = 120;
+                mulg_display_configure(config);
+                mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.minimum == 120 && link.preferredFrameRateRange.maximum == 120);
+                config.targetFramesPerSecond = 60;
+                mulg_display_configure(config); mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.maximum <= 60);
+                assert(!atomic_load(&pacing->_unlocked));
+                mulg_display_configure((MulgDisplayConfig){0}); mulg_display_set_background_throttle(0);
+                assert(link.preferredFrameRateRange.preferred == 30);
+                assert(!atomic_load(&pacing->_unlocked));
+                gameCode = NO;
+            }
             // A changed setter ABI must leave constructors alone as well.
             @interface FixtureBadMTKView : NSObject
             - (void)setPreferredFramesPerSecond:(int)fps;
@@ -490,6 +557,7 @@ struct MetalKitRateLifetimeTests {
                 assert(!(mulg_display_install_frame_rate_hooks(&attempted) & MulgDisplayHookMetalKitViewRate));
                 assert(class_getMethodImplementation(FixtureBadMTKView.class, @selector(initWithFrame:device:)) == constructor);
                 check_game_cadence();
+                check_unreal_pacer();
                 mulg_links = [NSHashTable weakObjectsHashTable];
                 mulg_mtk_views = [NSHashTable weakObjectsHashTable];
                 FixtureView *unhooked = [FixtureView new]; unhooked.preferredFramesPerSecond = 60;

@@ -78,6 +78,15 @@ int main(void) {
         gameCaller = NO;
         assert([other.name isEqualToString:@"Other Mac GPU"]);
         assert([device.name isEqualToString:@"Actual Mac GPU"]);
+        // The system metrics collector can rediscover both devices during play.
+        // No new hooks, reports, or installation lock are needed for known classes.
+        uint64_t installed = mulg_hook_installation_generation();
+        for (int i = 0; i < 256; ++i) {
+            observed_device(device);
+            observed_device(other);
+        }
+        assert(mulg_hook_installation_generation() == installed);
+        assert(deviceCreations == 3);
         identityActive = NO;
         assert(mulg_identity_copy_gpu_name(configured, sizeof(configured)) == 0);
         assert([device.name isEqualToString:@"Actual Mac GPU"]);

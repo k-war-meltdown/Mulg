@@ -52,13 +52,14 @@ public final class GraphicsModule: GameModule {
     private var interceptor: GraphicsInterceptor?
     private weak var context: ModuleContext?
     private var unrealFixed = false
-    private var unrealSampling = false
-    private var unrealSampleTimer: Timer?
+    private var unrealPacer = false
     private var installedHooks: MulgGraphicsHook = []
     public private(set) var coreOnly = false
     /// Modules that currently want `FramePresented` events (the performance overlay, latency).
     private var frameReportRequests: Set<ModuleID> = []
     private var lastRenderReport: ContinuousClock.Instant?
+    private var idleReportSurface: RenderReportSurface?
+    private var lastIdleSurfaceCheck: ContinuousClock.Instant?
     /// Presented frames since the last render report: count, first and last time, longest gap (seconds).
     private var presentedWindow: (frames: Int, first: CFTimeInterval, last: CFTimeInterval, longestGap: CFTimeInterval)?
     private let renderDiagnosticWriter = RenderDiagnosticWriter()
@@ -101,8 +102,6 @@ public final class GraphicsModule: GameModule {
         context.events.subscribe(GameClosing.self) { [weak self] _ in
             guard let self else { return }
             self.closing = true
-            self.unrealSampleTimer?.invalidate()
-            self.unrealSampleTimer = nil
             mulg_graphics_set_diagnostics_enabled(false)
             mulg_graphics_set_scene_trace_enabled(false)
             self.unityResolutionRetry?.invalidate()
@@ -127,16 +126,17 @@ public final class GraphicsModule: GameModule {
             mulg_graphics_purge_shader_cache()
         }
         // Archive saves wait longer while the game plays; a hidden window is a quiet moment.
-        context.events.subscribe(WindowVisibilityChanged.self) { event in
+        context.events.subscribe(WindowVisibilityChanged.self) { [weak self] event in
+            self?.idleReportSurface = nil
+            self?.lastIdleSurfaceCheck = nil
             if !event.visible { mulg_graphics_save_shader_archives() }
         }
         let settings = context.settings
+        unrealPacer = !coreOnly && NSClassFromString("FIOSFramePacer") != nil
+            && NSClassFromString("FIOSView") != nil
         if !coreOnly, let size = context.launchUnrealRenderSize,
            mulg_graphics_install_unreal_size(Int32(size.width), Int32(size.height)) {
             unrealFixed = true
-            // Sample short intervals without requesting a presentation callback every frame.
-            unrealSampling = true
-            scheduleUnrealSample(context)
             for method in ["CalculateContentScaleFactor:ScreenHeight:", "UpdateRenderWidth:andHeight:"] {
                 try? context.hooks.claim("FIOSView." + method, owner: id, kind: .swizzle, privateAPI: false)
             }
@@ -228,7 +228,7 @@ public final class GraphicsModule: GameModule {
 
     func applyConfig(_ settings: GameSettings) {
         guard !closing else { return }
-        mulg_graphics_set_diagnostics_enabled(!coreOnly && (unrealSampling || settings.mulg.diagnostics.debugGraphics))
+        mulg_graphics_set_diagnostics_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics)
         mulg_graphics_set_scene_trace_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics
             && settings.mulg.graphics.nativeSceneResolution)
         mulg_graphics_set_render_height(!unrealFixed && settings.mulg.display.retina ? Int32(settings.targetRenderHeight ?? 0) : 0)
@@ -237,10 +237,14 @@ public final class GraphicsModule: GameModule {
         // Frame-rate unlock (display.uncapFrameRate, on with "This display" too): present minimums of
         // 1/60 or 1/30 s shorten to the unlock target's frame time.
         let unlocked = settings.mulg.display.uncapFrameRate || ResolutionMode(setting: settings.resolution) == .display
-        let unlockTarget = frameLimit.framesPerSecond > 0 ? frameLimit.framesPerSecond : frameLimit.refreshRate
-        mulg_graphics_set_unlocked_frame_duration(!coreOnly && unlocked && unlockTarget > 60 ? 1 / Double(unlockTarget) : 0)
         let vsyncOff = !coreOnly && settings.mulg.graphics.vsyncOff
-        let measure = settings.mulg.diagnostics.measureInputLatency || settings.mulg.diagnostics.performanceOverlay
+        let ceiling = frameLimit.framesPerSecond > 0 ? frameLimit.framesPerSecond : frameLimit.refreshRate
+        let unlockTarget = unrealPacer && !vsyncOff ? min(ceiling, frameLimit.refreshRate) : ceiling
+        mulg_graphics_set_unlocked_frame_duration(!coreOnly && unlocked && unlockTarget > 60 ? 1 / Double(unlockTarget) : 0)
+        let pacedByUnreal = FrameLimiter.unrealPacing(pacer: unrealPacer, enabled: unlocked && !coreOnly
+            && settings.mulg.engine.isModuleEnabled(.display), refreshRate: frameLimit.refreshRate, target: unlockTarget)
+        let measure = (unrealFixed && settings.mulg.diagnostics.debugGraphics)
+            || settings.mulg.diagnostics.measureInputLatency || settings.mulg.diagnostics.performanceOverlay
             || !frameReportRequests.isEmpty
         mulg_graphics_configure(MulgGraphicsConfig(
             lowLatency: settings.mulg.display.lowLatency ? 1 : 0,
@@ -253,8 +257,9 @@ public final class GraphicsModule: GameModule {
                                                               refreshRate: frameLimit.refreshRate, vsyncEnabled: !vsyncOff),
             refreshPeriod: 1 / FrameLimiter.refreshRate(frameLimit.refreshRate),
             variableRefresh: frameLimit.variableRefresh ? 1 : 0,
-            justInTimeFrameStart: !coreOnly && !vsyncOff && settings.mulg.graphics.justInTimeFrameStart ? 1 : 0,
-            vsyncDisabled: vsyncOff ? 1 : 0))
+            justInTimeFrameStart: !coreOnly && !vsyncOff && !pacedByUnreal && settings.mulg.graphics.justInTimeFrameStart ? 1 : 0,
+            vsyncDisabled: vsyncOff ? 1 : 0,
+            unrealPacing: pacedByUnreal ? 1 : 0))
         if let mainLayer {
             mulg_graphics_update_render_surface(mainLayer, unrealFixed ? 0 : Self.renderSurfaceHeight(settings))
             mulg_graphics_apply_layer_config(mainLayer)
@@ -437,7 +442,7 @@ public final class GraphicsModule: GameModule {
                 }
             }
             // Keeps the report current while the game plays (render targets change after loading).
-            if let mainLayer, lastRenderReport.map({ $0.duration(to: .now) >= .seconds(10) }) ?? true {
+            if context.settings.mulg.diagnostics.debugGraphics, let mainLayer, lastRenderReport.map({ $0.duration(to: .now) >= .seconds(10) }) ?? true {
                 writeRenderReport(layer: mainLayer, context: context)
             }
         }
@@ -474,25 +479,36 @@ public final class GraphicsModule: GameModule {
 
     // MARK: MetalFX on/off
 
-    private func scheduleUnrealSample(_ context: ModuleContext) {
-        unrealSampleTimer = Timer.scheduledTimer(withTimeInterval: unrealSampling ? 3 : 12, repeats: false) {
-            [weak self, weak context] _ in
-            MainActor.assumeIsolated {
-                guard let self, let context, !self.closing else { return }
-                if self.unrealSampling, let layer = self.mainLayer {
-                    self.writeRenderReport(layer: layer, context: context)
-                }
-                self.unrealSampling.toggle()
-                mulg_graphics_set_diagnostics_enabled(self.unrealSampling || context.settings.mulg.diagnostics.debugGraphics)
-                self.scheduleUnrealSample(context)
-            }
-        }
+    struct RenderReportSurface: Equatable {
+        let layer: ObjectIdentifier
+        let pixels: CGSize
+        let bounds: CGSize
+        let scale: CGFloat
+    }
+
+    // Viewport activity still arrives during steady-state play. Avoid building
+    // and serializing a full report every second just to repeat the same size.
+    // Live measurements and changes retain the original one-second cadence.
+    nonisolated static func renderReportDue(elapsed: Duration, previous: RenderReportSurface?,
+                                             idle: RenderReportSurface?) -> Bool {
+        elapsed >= .seconds(1) && (idle == nil || idle != previous || elapsed >= .seconds(30))
     }
 
     private func writeRenderReport(layer: CAMetalLayer, context: ModuleContext) {
-        guard !coreOnly && (unrealSampling || context.settings.mulg.diagnostics.debugGraphics) else { return }
-        guard lastRenderReport.map({ $0.duration(to: .now) >= .seconds(1) }) ?? true else { return }
-        lastRenderReport = .now
+        guard !coreOnly && (unrealFixed || context.settings.mulg.diagnostics.debugGraphics) else { return }
+        let now = ContinuousClock.now
+        let elapsed = lastRenderReport?.duration(to: now) ?? .seconds(30)
+        guard elapsed >= .seconds(1) else { return }
+        let diagnostics = context.settings.mulg.diagnostics
+        let idle = unrealFixed && !diagnostics.debugGraphics && !diagnostics.measureInputLatency
+            && !diagnostics.performanceOverlay && frameReportRequests.isEmpty && presentedWindow == nil
+        if idle, let lastIdleSurfaceCheck, lastIdleSurfaceCheck.duration(to: now) < .seconds(1) { return }
+        lastIdleSurfaceCheck = idle ? now : nil
+        let surface = idle ? RenderReportSurface(layer: ObjectIdentifier(layer), pixels: layer.drawableSize,
+                                                 bounds: layer.bounds.size, scale: layer.contentsScale) : nil
+        guard Self.renderReportDue(elapsed: elapsed, previous: idleReportSurface, idle: surface) else { return }
+        idleReportSurface = surface
+        lastRenderReport = now
         var report = mulg_graphics_render_geometry(layer) as? [String: Any] ?? [:]
         report["resolutionMode"] = context.settings.resolution
         report["metalFXEnabled"] = metalFXEnabled
@@ -605,6 +621,8 @@ public final class GraphicsModule: GameModule {
     /// game runs (§5.2, §7), so MetalFX can be switched from the app as well as by hotkey.
     func settingsChanged(from old: GameSettings, context: ModuleContext) {
         guard !closing else { return }
+        idleReportSurface = nil
+        lastIdleSurfaceCheck = nil
         let new = context.settings.mulg.graphics
         applyConfig(context.settings)
         guard !coreOnly else { return }
@@ -684,6 +702,13 @@ extension MetalFXPreset {
 /// whole refreshes on fixed-rate screens and exactly 1/limit on variable-rate screens in full
 /// screen. Vsync-free presentation uses an absolute cap independent of display refresh.
 public enum FrameLimiter {
+    // FIOSFramePacer wakes the game on a different thread from Metal submission.
+    // A post-commit sleep would stall UE's RHI thread, not delay input sampling.
+    // Keep the Metal present cap, but avoid the second wait and its GPU callbacks.
+    static func unrealPacing(pacer: Bool, enabled: Bool, refreshRate: Int, target: Int) -> Bool {
+        pacer && enabled && min(refreshRate, target) > 60
+    }
+
     static func refreshRate(_ rate: Int) -> Double { Double(rate > 0 ? rate : 60) }
     /// Display refreshes per frame for a limit (2 for 60 at 120 Hz, 1.33 for 90), or 0 for none.
     public static func refreshesPerFrame(framesPerSecond: Int, refreshRate: Int, vsyncEnabled: Bool = true) -> Double {

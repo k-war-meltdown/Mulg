@@ -34,7 +34,7 @@ enum UnrealFrameLimit {
         let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard info.isRegularFile == true, info.isSymbolicLink == false,
               let count = info.fileSize, count <= 4 * 1024 * 1024,
-              var text = String(data: try Data(contentsOf: file), encoding: .utf8),
+              var text = String(validating: try Data(contentsOf: file), as: UTF8.self),
               !text.contains("\0") else { return }
 
         // UE may change decimal formatting or reset the limit on shutdown.

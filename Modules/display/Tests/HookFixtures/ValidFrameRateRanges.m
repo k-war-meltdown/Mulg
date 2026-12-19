@@ -4,7 +4,8 @@
 #import <MulgDisplayHooks.h>
 #include <assert.h>
 
-BOOL mulg_engine_is_game_caller(const void *caller) { return NO; }
+static BOOL gameCaller;
+BOOL mulg_engine_is_game_caller(const void *caller) { return gameCaller; }
 BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, double interval, void (^callback)(void)) {
     callback();
     return drivesFrames;
@@ -17,6 +18,13 @@ BOOL mulg_engine_display_link_callback_timed(BOOL drivesFrames, double elapsed, 
 @end
 @implementation FrameTarget
 - (void)tick:(CADisplayLink *)link {}
+@end
+
+@interface FIOSFramePacer : NSObject
+- (void)signal:(CADisplayLink *)link;
+@end
+@implementation FIOSFramePacer
+- (void)signal:(CADisplayLink *)link {}
 @end
 
 int main(void) {
@@ -67,6 +75,24 @@ int main(void) {
         mulg_display_set_background_throttle(0);
         assert(CAFrameRateRangeIsEqualToRange(link.preferredFrameRateRange, CAFrameRateRangeMake(24, 60, 30)));
         [link invalidate];
+        gameCaller = YES;
+        CADisplayLink *ue = [CADisplayLink displayLinkWithTarget:[FIOSFramePacer new] selector:@selector(signal:)];
+        const int panels[] = {0, 75, 90, 120, 144, 165, 240, 300, 360, 500};
+        for (int i = 0; i < sizeof panels / sizeof *panels; i++) {
+            int hz = panels[i], target = hz ? MIN(120, hz) : 120;
+            unlock.fixedRefreshRate = hz;
+            unlock.targetFramesPerSecond = target;
+            mulg_display_configure(unlock);
+            ue.preferredFramesPerSecond = 60;
+            CAFrameRateRange applied = ue.preferredFrameRateRange;
+            assert(applied.minimum == target && applied.maximum == applied.preferred);
+            assert(applied.preferred >= target && (!hz || applied.preferred <= hz));
+            if (hz) assert(fabs(hz / applied.preferred - round(hz / applied.preferred)) < 1e-5);
+        }
+        mulg_display_configure((MulgDisplayConfig){0});
+        mulg_display_set_background_throttle(0);
+        assert(ue.preferredFrameRateRange.preferred == 60);
+        [ue invalidate];
         puts("PASS: real Catalyst display links accept legacy FPS, default caps and visibility transitions");
     }
 }
