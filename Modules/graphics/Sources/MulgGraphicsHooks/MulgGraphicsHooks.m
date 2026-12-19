@@ -1447,7 +1447,9 @@ static void native_commit(id buffer, SEL selector, Commit commit, NSArray *stale
     @finally { stale_presentations = previous; }
 }
 
+static void graph_commit(id buffer);
 static void mulg_buffer_commit(id self, SEL _cmd) {
+    graph_commit(self);
     NSArray<MulgBufferPresent *> *requests = take_presents(self);
     if (!requests) {
         native_commit(self, _cmd, (Commit)ORIGINAL(self, _cmd, mulg_buffer_commit), nil);
@@ -2175,6 +2177,83 @@ typedef void (*NewPipelineAsync)(id, SEL, id, id);
 typedef void (*NewPipelineWithOptionsAsync)(id, SEL, id, MTLPipelineOption, id);
 
 
+// Device-created Metal 3 pipelines don't expose pipeline.reflection. Request
+// binding metadata as part of the original compilation. No second compilation
+// on success, no binary scanning and no changes to application descriptors.
+static _Atomic(bool) unityReflectionWanted;
+static char unityBindingKey;
+static __thread BOOL unityBuildingPipeline;
+
+static void remember_unity_bindings(id pipeline, MTLRenderPipelineReflection *reflection) {
+    if (!pipeline || !reflection || !atomic_load(&unityReflectionWanted)) return;
+    NSMutableDictionary *slots = nil;
+    for (NSUInteger stage = 0; stage < 2; ++stage) {
+        for (id<MTLBinding> binding in (stage ? reflection.fragmentBindings : reflection.vertexBindings)) {
+            if (binding.type != MTLBindingTypeTexture || binding.index >= 128 ||
+                !binding.isUsed || binding.access != MTLBindingAccessReadOnly || !binding.name.length) continue;
+            if (!slots) slots = [NSMutableDictionary dictionary];
+            slots[@(stage * 128 + binding.index)] = binding.name.lowercaseString;
+        }
+    }
+    if (slots) objc_setAssociatedObject(pipeline, &unityBindingKey, [slots copy], OBJC_ASSOCIATION_RETAIN);
+}
+
+static id __attribute__((ns_returns_retained)) unity_pipeline_options(id device, SEL cmd, id descriptor,
+                                MTLPipelineOption options, id __autoreleasing *reflection, NSError **error) {
+    NewPipelineWithReflection build = (NewPipelineWithReflection)ORIGINAL(device, cmd, unity_pipeline_options);
+    if (!atomic_load(&unityReflectionWanted) || unityBuildingPipeline || !descriptor)
+        return build(device, cmd, descriptor, options, reflection, error);
+    unityBuildingPipeline = YES;
+    @try {
+        if (options & MTLPipelineOptionBindingInfo) {
+            id result = build(device, cmd, descriptor, options, reflection, error);
+            if (result && reflection) remember_unity_bindings(result, *reflection);
+            return result;
+        }
+        // Never change a caller-supplied reflection contract.
+        if (reflection || options != 0) return build(device, cmd, descriptor, options, reflection, error);
+        id info = nil;
+        id result = build(device, cmd, descriptor, MTLPipelineOptionBindingInfo, &info, NULL);
+        if (!result) return build(device, cmd, descriptor, options, reflection, error);
+        remember_unity_bindings(result, info);
+        return result;
+    } @finally { unityBuildingPipeline = NO; }
+}
+
+static id __attribute__((ns_returns_retained)) unity_pipeline(id device, SEL cmd, id descriptor, NSError **error) {
+    NewPipeline original = (NewPipeline)ORIGINAL(device, cmd, unity_pipeline);
+    if (!atomic_load(&unityReflectionWanted) || unityBuildingPipeline || !descriptor)
+        return original(device, cmd, descriptor, error);
+    SEL selector = @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:);
+    NewPipelineWithReflection build = (NewPipelineWithReflection)ORIGINAL(device, selector, unity_pipeline_options);
+    if (!build) return original(device, cmd, descriptor, error);
+    unityBuildingPipeline = YES;
+    @try {
+        id info = nil;
+        id result = build(device, selector, descriptor, MTLPipelineOptionBindingInfo, &info, NULL);
+        if (!result) return original(device, cmd, descriptor, error);
+        remember_unity_bindings(result, info);
+        return result;
+    } @finally { unityBuildingPipeline = NO; }
+}
+
+static void unity_pipeline_options_async(id device, SEL cmd, id descriptor, MTLPipelineOption options,
+                                         MTLNewRenderPipelineStateWithReflectionCompletionHandler handler) {
+    NewPipelineWithOptionsAsync original = (NewPipelineWithOptionsAsync)ORIGINAL(device, cmd, unity_pipeline_options_async);
+    // Never replay an asynchronous descriptor. Its backing shader data
+    // can be released before completion, even if the descriptor was copied.
+    if (!handler || !atomic_load(&unityReflectionWanted) || unityBuildingPipeline ||
+        !(options & MTLPipelineOptionBindingInfo)) {
+        original(device, cmd, descriptor, options, handler);
+        return;
+    }
+    original(device, cmd, descriptor, options,
+        ^(id<MTLRenderPipelineState> result, MTLRenderPipelineReflection *info, NSError *error) {
+            remember_unity_bindings(result, info);
+            handler(result, info, error);
+        });
+}
+
 /// Render, compute, mesh and tile pipelines share the `options:` builds: one hook per shape,
 /// the kind found from the selector.
 typedef NS_ENUM(int, PipelineKind) { PipelineRender, PipelineCompute, PipelineMesh, PipelineTile, PipelineKinds };
@@ -2770,11 +2849,13 @@ static void record_pass(id<MTLTexture> texture, BOOL colorDepth, BOOL depthOnly)
 
 static void record_scene_pass(MTLRenderPassDescriptor *descriptor, const void *caller);
 
-// Sample explicit Metal viewports on passes with both color and depth. Treat
+// Sample explicit Metal viewports and depth-only scissor rectangles. Treat
 // multiple color attachments as geometry evidence, never as proof of identity.
 // Match only the encoder just created on this thread. Parallel work may be missed.
 typedef struct {
     NSUInteger width, height, viewportWidth, viewportHeight, colors, format, count;
+    double x, y;
+    BOOL scissor;
 } MulgDepthSample;
 static MulgDepthSample depthSamples[48];
 static os_unfair_lock depthLock = OS_UNFAIR_LOCK_INIT;
@@ -2782,19 +2863,14 @@ static __thread uintptr_t depthEncoder;
 static __thread MulgDepthSample depthPass;
 static _Atomic(uintptr_t) sampledEncoderClass;
 
-static void observe_viewport(id self, SEL cmd, MTLViewport viewport) {
-    ((void (*)(id, SEL, MTLViewport))ORIGINAL(self, cmd, observe_viewport))(self, cmd, viewport);
-    if (depthEncoder != (uintptr_t)(__bridge void *)self || !atomic_load(&graphics_diagnostics_enabled)
-        || !(viewport.width >= 1 && viewport.width <= 32768 && viewport.height >= 1 && viewport.height <= 32768)) return;
-    MulgDepthSample sample = depthPass;
-    sample.viewportWidth = (NSUInteger)viewport.width;
-    sample.viewportHeight = (NSUInteger)viewport.height;
+static void record_depth_rect(MulgDepthSample sample) {
     os_unfair_lock_lock(&depthLock);
     for (size_t i = 0; i < sizeof depthSamples / sizeof *depthSamples; i++) {
         MulgDepthSample *slot = &depthSamples[i];
         if (!slot->count) *slot = sample;
         if (slot->width == sample.width && slot->height == sample.height &&
             slot->viewportWidth == sample.viewportWidth && slot->viewportHeight == sample.viewportHeight &&
+            slot->x == sample.x && slot->y == sample.y && slot->scissor == sample.scissor &&
             slot->colors == sample.colors && slot->format == sample.format) {
             slot->count++;
             break;
@@ -2803,18 +2879,51 @@ static void observe_viewport(id self, SEL cmd, MTLViewport viewport) {
     os_unfair_lock_unlock(&depthLock);
 }
 
+static void graph_viewport(id encoder, MTLViewport viewport);
+static void graph_scissor(id encoder, MTLScissorRect rect);
+static void observe_viewport(id self, SEL cmd, MTLViewport viewport) {
+    graph_viewport(self, viewport);
+    ((void (*)(id, SEL, MTLViewport))ORIGINAL(self, cmd, observe_viewport))(self, cmd, viewport);
+    if (depthEncoder != (uintptr_t)(__bridge void *)self || !atomic_load(&graphics_diagnostics_enabled)
+        || !(viewport.width >= 1 && viewport.width <= 32768 && viewport.height >= 1 && viewport.height <= 32768)) return;
+    if (!isfinite(viewport.originX) || !isfinite(viewport.originY)) return;
+    MulgDepthSample sample = depthPass;
+    sample.x = viewport.originX;
+    sample.y = viewport.originY;
+    sample.viewportWidth = (NSUInteger)viewport.width;
+    sample.viewportHeight = (NSUInteger)viewport.height;
+    record_depth_rect(sample);
+}
+
+static void observe_scissor(id self, SEL cmd, MTLScissorRect rect) {
+    graph_scissor(self, rect);
+    ((void (*)(id, SEL, MTLScissorRect))ORIGINAL(self, cmd, observe_scissor))(self, cmd, rect);
+    if (depthEncoder != (uintptr_t)(__bridge void *)self || !atomic_load(&graphics_diagnostics_enabled)
+        || depthPass.colors || !rect.width || !rect.height) return;
+    MulgDepthSample sample = depthPass;
+    sample.scissor = YES;
+    sample.x = rect.x;
+    sample.y = rect.y;
+    sample.viewportWidth = rect.width;
+    sample.viewportHeight = rect.height;
+    record_depth_rect(sample);
+}
+
 static void observe_depth_encoder(id encoder, NSUInteger colors, id<MTLTexture> texture) {
     Class cls = object_getClass(encoder);
     uintptr_t unknown = 0;
     if (atomic_compare_exchange_strong(&sampledEncoderClass, &unknown, (uintptr_t)(__bridge void *)cls)) {
         mulg_swizzle_checked_owned("graphics", cls, @selector(setViewport:), (IMP)observe_viewport,
                                    NULL, @encode(void), @[@(@encode(MTLViewport))]);
+        mulg_swizzle_checked_owned("graphics", cls, @selector(setScissorRect:), (IMP)observe_scissor,
+                                   NULL, @encode(void), @[@(@encode(MTLScissorRect))]);
     }
-    depthPass = (MulgDepthSample){texture.width, texture.height, 0, 0, colors, texture.pixelFormat, 0};
+    depthPass = (MulgDepthSample){ .width = texture.width, .height = texture.height,
+        .colors = colors, .format = texture.pixelFormat };
     depthEncoder = (uintptr_t)(__bridge void *)encoder;
 }
 
-static NSArray *take_depth_samples(void) {
+static NSArray *take_depth_samples(NSMutableArray *scissors) {
     MulgDepthSample samples[48];
     os_unfair_lock_lock(&depthLock);
     memcpy(samples, depthSamples, sizeof samples);
@@ -2823,7 +2932,14 @@ static NSArray *take_depth_samples(void) {
     NSMutableArray *result = [NSMutableArray array];
     for (size_t i = 0; i < sizeof samples / sizeof *samples && samples[i].count; i++) {
         MulgDepthSample s = samples[i];
+        if (s.scissor) {
+            [scissors addObject:@{@"width": @(s.width), @"height": @(s.height), @"x": @(s.x), @"y": @(s.y),
+                @"scissorWidth": @(s.viewportWidth), @"scissorHeight": @(s.viewportHeight),
+                @"pixelFormat": @(s.format), @"count": @(s.count)}];
+            continue;
+        }
         [result addObject:@{@"width": @(s.width), @"height": @(s.height), @"viewportWidth": @(s.viewportWidth),
+            @"originX": @(s.x), @"originY": @(s.y),
             @"viewportHeight": @(s.viewportHeight), @"colors": @(s.colors), @"pixelFormat": @(s.format), @"count": @(s.count)}];
     }
     return result;
@@ -2842,7 +2958,8 @@ static void observe_effect(id<MTLTexture> texture, NSUInteger level, BOOL depth)
     static NSArray<NSString *> *terms;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        terms = @[@"shadow", @"light", @"gbuffer", @"occlusion", @"ssao", @"reflection", @"ssr",
+        terms = @[@"shadow", @"light", @"gbuffer", @"hdr", @"cascade", @"contact", @"penumbra",
+                  @"irradiance", @"radiance", @"specular", @"diffuse", @"ssgi", @"probe", @"caustic", @"occlusion", @"ssao", @"reflection", @"ssr",
                   @"bloom", @"fog", @"volumetric", @"transparent", @"depth", @"motion", @"normal",
                   @"emission", @"decal", @"distortion", @"postprocess", @"colorgrading", @"tonemap"];
     });
@@ -2866,9 +2983,59 @@ static NSArray *take_effect_hints(void) {
     return hints.array ?: @[];
 }
 
+// One outstanding Unity request. A raw size match is never an effect ID.
+// Check that Metal is actually encoding a complete scene attachment group
+// before asking a renderer without GraphicsSettings to change its own buffers.
+static _Atomic(uint64_t) unityPassRequest;
+static const uint64_t unityPassSeen = UINT64_C(1) << 63;
+static const uint64_t unityPassExpired = UINT64_C(1) << 62;
+
+static BOOL unity_attachment(MTLRenderPassAttachmentDescriptor *attachment,
+                             NSUInteger width, NSUInteger height, NSUInteger samples) {
+    id<MTLTexture> t = attachment.texture, resolve = attachment.resolveTexture;
+    if (!t) return !resolve;
+    if (attachment.level || attachment.slice || attachment.depthPlane ||
+        t.width != width || t.height != height || t.sampleCount != samples ||
+        t.mipmapLevelCount != 1 || t.parentTexture ||
+        t.textureType != (samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D)) return NO;
+    if (!resolve) return attachment.storeAction != MTLStoreActionMultisampleResolve &&
+        attachment.storeAction != MTLStoreActionStoreAndMultisampleResolve;
+    return samples > 1 && !attachment.resolveLevel && !attachment.resolveSlice && !attachment.resolveDepthPlane &&
+        resolve.textureType == MTLTextureType2D && resolve.sampleCount == 1 && resolve.mipmapLevelCount == 1 &&
+        !resolve.parentTexture && resolve.width == width && resolve.height == height &&
+        resolve.pixelFormat == t.pixelFormat;
+}
+
+static BOOL unity_scene_group(MTLRenderPassDescriptor *pass, uint64_t request) {
+    NSUInteger w = request >> 32, h = (uint32_t)request;
+    id<MTLTexture> depth = pass.depthAttachment.texture;
+    if (!depth || depth.width != w || depth.height != h || !pass.colorAttachments[0].texture ||
+        pass.renderTargetArrayLength > 1 || pass.rasterizationRateMap ||
+        (pass.renderTargetWidth && pass.renderTargetWidth != w) ||
+        (pass.renderTargetHeight && pass.renderTargetHeight != h)) return NO;
+    NSUInteger samples = depth.sampleCount;
+    if (!samples || !unity_attachment(pass.depthAttachment, w, h, samples) ||
+        !unity_attachment(pass.stencilAttachment, w, h, samples)) return NO;
+    for (NSUInteger i = 0; i < 8; ++i)
+        if (!unity_attachment(pass.colorAttachments[i], w, h, samples)) return NO;
+    return YES;
+}
+
+#include "MulgMetalDependencies.h"
+
 static id mulg_render_encoder(id self, SEL selector, MTLRenderPassDescriptor *descriptor) {
-    if (!atomic_load_explicit(&graphics_diagnostics_enabled, memory_order_relaxed))
+    uint64_t generation = atomic_load_explicit(&graphActive, memory_order_relaxed);
+    uint64_t request = atomic_load_explicit(&unityPassRequest, memory_order_relaxed);
+    BOOL inspect = request && !(request & (unityPassSeen | unityPassExpired));
+    BOOL diagnostics = atomic_load_explicit(&graphics_diagnostics_enabled, memory_order_relaxed);
+    if (!diagnostics && !inspect && !generation)
         return ((DescriptorFactory)ORIGINAL(self, selector, mulg_render_encoder))(self, selector, descriptor);
+    BOOL matches = inspect && unity_scene_group(descriptor, request);
+    id encoder = ((DescriptorFactory)ORIGINAL(self, selector, mulg_render_encoder))(self, selector, descriptor);
+    if (generation && encoder) graph_begin(self, encoder, descriptor, generation);
+    if (encoder && matches)
+        atomic_compare_exchange_strong(&unityPassRequest, &request, request | unityPassSeen);
+    if (!diagnostics) return encoder;
     // The pass size count for rendering.json (renderPassSizes).
     id<MTLTexture> color = nil, depth = descriptor.depthAttachment.texture;
     BOOL trace = atomic_load_explicit(&scene_trace_enabled, memory_order_relaxed);
@@ -2883,7 +3050,6 @@ static id mulg_render_encoder(id self, SEL selector, MTLRenderPassDescriptor *de
         if (!depth && !trace) break;
     }
     depthEncoder = 0;
-    id encoder = ((DescriptorFactory)ORIGINAL(self, selector, mulg_render_encoder))(self, selector, descriptor);
     if (encoder) record_pass(color ?: depth, color && depth, !color && depth);
     if (encoder && depth) observe_depth_encoder(encoder, colors, color ?: depth);
     if (encoder) record_scene_pass(descriptor, __builtin_return_address(0));
@@ -2931,7 +3097,9 @@ NSDictionary *mulg_graphics_recent_render_pass_sizes(void) {
     [sizes sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [b[@"passes"] compare:a[@"passes"]];
     }];
-    return @{@"sizes": sizes, @"depthViewports": take_depth_samples(), @"textureLabelHints": take_effect_hints(), @"unrecordedPasses": @(atomic_exchange_explicit(&pass_size_overflow, 0, memory_order_relaxed)),
+    NSMutableArray *scissors = [NSMutableArray array];
+    NSArray *viewports = take_depth_samples(scissors);
+    return @{@"sizes": sizes, @"dependencies": graph_report(), @"depthViewports": viewports, @"depthOnlyScissors": scissors, @"textureLabelHints": take_effect_hints(), @"unrecordedPasses": @(atomic_exchange_explicit(&pass_size_overflow, 0, memory_order_relaxed)),
         @"scope": @"Render attachments observed since the previous report; scene identity unverified"};
 }
 
@@ -3197,12 +3365,13 @@ static MulgGraphicsHook install_buffer(Class cls) {
         NSNumber *known = objc_getAssociatedObject(cls, &kBufferDiscovery);
         if (known) return (MulgGraphicsHook)known.unsignedIntValue;
         MulgGraphicsHook installed = 0;
+        graph_install_barriers(cls);
         BOOL plain = hook(cls, @selector(presentDrawable:), (IMP)mulg_buffer_present, NULL, @encode(void), @[@(@encode(id))]);
         BOOL timed = hook(cls, @selector(presentDrawable:atTime:), (IMP)mulg_buffer_present_at_time, NULL, @encode(void), @[@(@encode(id)), @(@encode(CFTimeInterval))]);
         BOOL duration = hook(cls, @selector(presentDrawable:afterMinimumDuration:), (IMP)mulg_buffer_present_after_duration, NULL, @encode(void), @[@(@encode(id)), @(@encode(CFTimeInterval))]);
         if (plain && timed && duration) installed |= MulgGraphicsHookCommandBufferPresent;
         if (hook(cls, @selector(commit), (IMP)mulg_buffer_commit, NULL, @encode(void), @[])) installed |= MulgGraphicsHookCommandBufferCommit;
-        if (atomic_load(&graphics_diagnostics_enabled) &&
+        if ((atomic_load(&graphics_diagnostics_enabled) || atomic_load(&unityPassRequest) || atomic_load(&graphActive)) &&
             hook(cls, @selector(renderCommandEncoderWithDescriptor:), (IMP)mulg_render_encoder, NULL, @encode(id), @[@(@encode(id))]))
             installed |= MulgGraphicsHookRenderPassSizes;
         objc_setAssociatedObject(cls, &kBufferDiscovery, @(installed), OBJC_ASSOCIATION_RETAIN);
@@ -3216,11 +3385,11 @@ BOOL mulg_graphics_diagnostics_enabled(void) {
     return atomic_load_explicit(&graphics_diagnostics_enabled, memory_order_relaxed);
 }
 
-void mulg_graphics_set_diagnostics_enabled(BOOL enabled) {
-    if (atomic_exchange(&graphics_diagnostics_enabled, enabled) == (bool)enabled || !enabled) return;
+static void ensure_pass_hook(void) {
     Class cls = (__bridge Class)(void *)atomic_load(&mulg_buffer_class_address);
     if (!cls) return; // Normal command-buffer discovery installs it later.
     @synchronized (mulg_lock(cls)) {
+        graph_install_barriers(cls);
         MulgGraphicsHook installed = (MulgGraphicsHook)[objc_getAssociatedObject(cls, &kBufferDiscovery) unsignedIntValue];
         if (!(installed & MulgGraphicsHookRenderPassSizes) &&
             hook(cls, @selector(renderCommandEncoderWithDescriptor:), (IMP)mulg_render_encoder, NULL, @encode(id), @[@(@encode(id))])) {
@@ -3228,6 +3397,34 @@ void mulg_graphics_set_diagnostics_enabled(BOOL enabled) {
             objc_setAssociatedObject(cls, &kBufferDiscovery, @(installed), OBJC_ASSOCIATION_RETAIN);
         }
     }
+}
+
+void mulg_graphics_set_diagnostics_enabled(BOOL enabled) {
+    if (atomic_exchange(&graphics_diagnostics_enabled, enabled) != (bool)enabled && enabled) ensure_pass_hook();
+}
+
+BOOL mulg_graphics_unity_pass_ready(int32_t width, int32_t height) {
+    uint64_t request = width > 1 && height > 1 ? ((uint64_t)width << 32) | (uint32_t)height : 0;
+    static unsigned attempts;
+    uint64_t previous = atomic_load(&unityPassRequest);
+    if (request && graph_has_scene(request)) {
+        // A graph match is scoped to its sampling window. Stop the separate
+        // attachment probe without converting the match to a permanent hit.
+        if (previous == request) atomic_compare_exchange_strong(&unityPassRequest, &previous, 0);
+        return YES;
+    }
+    if (request && previous == (request | unityPassSeen)) return YES;
+    if (previous == (request | unityPassExpired) && ++attempts < 30) return NO;
+    if (request != previous) {
+        attempts = 0;
+        atomic_store(&unityPassRequest, request);
+        if (request) ensure_pass_hook();
+    } else if (request && ++attempts == 5) {
+        // Back off after five ticks. Loading screens can last longer than
+        // this window, so allow a later retry at the same resolution.
+        atomic_compare_exchange_strong(&unityPassRequest, &previous, request | unityPassExpired);
+    }
+    return NO;
 }
 
 static MulgGraphicsHook install_drawable(Class cls) {
@@ -3316,6 +3513,25 @@ static id __attribute__((ns_returns_retained)) mulg_new_queue_descriptor(id self
     return discover_queue(((NewQueueDescriptor)ORIGINAL(self, selector, mulg_new_queue_descriptor))(self, selector, descriptor, error));
 }
 
+// The archive owns these same selectors when available. Do not layer
+// replacements over it or start the archive just to request reflection.
+static void install_unity_reflection(Class cls) {
+    static char installed;
+    if (!cls || !atomic_load(&unityReflectionWanted) || atomic_load(&shader_ready) ||
+        objc_getAssociatedObject(cls, &installed)) return;
+    @synchronized (mulg_lock(cls)) {
+        if (objc_getAssociatedObject(cls, &installed)) return;
+        if (hook(cls, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),
+                 (IMP)unity_pipeline_options, NULL, @encode(id),
+                 @[@(@encode(id)), @(@encode(MTLPipelineOption)), @(@encode(id __autoreleasing *)), @(@encode(NSError *__autoreleasing *))]))
+            hook(cls, @selector(newRenderPipelineStateWithDescriptor:error:), (IMP)unity_pipeline, NULL,
+                 @encode(id), @[@(@encode(id)), @(@encode(NSError *__autoreleasing *))]);
+        hook(cls, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:),
+             (IMP)unity_pipeline_options_async, NULL, @encode(void), @[@(@encode(id)), @(@encode(MTLPipelineOption)), @"@?"]);
+        objc_setAssociatedObject(cls, &installed, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+
 static void install_device(Class cls) {
     if (!cls) return;
     install_shader_device(cls);
@@ -3352,6 +3568,7 @@ static void discover_presentation_device(id<MTLDevice> device) {
     if (!device) return;
     __unsafe_unretained Class cls = object_getClass(device);
     install_device(cls);
+    install_unity_reflection(cls);
     install_scene_trace(cls);
     static char seeded;
     if (objc_getAssociatedObject(device, &seeded)) return;

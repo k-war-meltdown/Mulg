@@ -15,8 +15,18 @@ void mulg_engine_frame_presented_in_context(id context) {}
 @interface CostTexture : NSObject
 @property NSUInteger width, height, sampleCount, pixelFormat;
 @property(copy) NSString *label;
+@property NSUInteger mipmapLevelCount, textureType;
+@property(weak) id parentTexture;
 @end
 @implementation CostTexture
+@end
+
+@interface GraphEncoder : NSObject
+@end
+@implementation GraphEncoder
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {}
+- (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index {}
+- (void)drawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {}
 @end
 
 @interface CostBuffer : NSObject
@@ -108,4 +118,58 @@ int main(void) { @autoreleasepool {
     NSDictionary *row = [report[@"sizes"] firstObject];
     assert([row[@"depthOnlyPasses"] intValue] == 1 && [row[@"colorDepthPasses"] intValue] == 1);
     mulg_graphics_set_scene_trace_enabled(NO);
+    mulg_graphics_set_diagnostics_enabled(NO);
+    mulg_graphics_unity_graph(3176, 1412);
+    uint64_t generation = atomic_load(&graphActive);
+    CostTexture *depth = [CostTexture new];
+    scene.width = 3176; scene.height = 1412;
+    half.width = depth.width = 1588; half.height = depth.height = 706;
+    depth.sampleCount = 1;
+    scene.mipmapLevelCount = half.mipmapLevelCount = depth.mipmapLevelCount = 1;
+    scene.textureType = half.textureType = depth.textureType = MTLTextureType2D;
+    MTLRenderPassDescriptor *producer = [MTLRenderPassDescriptor renderPassDescriptor];
+    producer.colorAttachments[0].texture = (id)half;
+    producer.colorAttachments[0].storeAction = MTLStoreActionStore;
+    producer.depthAttachment.texture = (id)depth;
+    MTLRenderPassDescriptor *consumer = [MTLRenderPassDescriptor renderPassDescriptor];
+    consumer.colorAttachments[0].texture = (id)scene;
+    GraphEncoder *a = [GraphEncoder new], *b = [GraphEncoder new];
+    graph_begin(buffer, a, producer, generation);
+    [a drawPrimitives:3 vertexStart:0 vertexCount:3];
+    graph_begin(buffer, b, consumer, generation);
+    [b setFragmentTexture:half atIndex:1];
+    [b setFragmentTexture:nil atIndex:1];
+    [b drawPrimitives:3 vertexStart:0 vertexCount:3];
+    assert(graph_pass(b)->graph->edges.count == 0);
+    [b setFragmentTexture:half atIndex:1];
+    [b drawPrimitives:3 vertexStart:0 vertexCount:3];
+    graph_commit(buffer);
+    assert([graph_report()[@"edges"] count] == 1);
+    assert(![graph_report()[@"sceneDependency"] boolValue]); // no reflection
+    producer.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+    graph_begin(buffer, a, producer, generation);
+    [a drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [a setColorStoreAction:MTLStoreActionStore atIndex:0];
+    graph_begin(buffer, b, consumer, generation);
+    [b setFragmentTexture:half atIndex:1];
+    [b drawPrimitives:3 vertexStart:0 vertexCount:3];
+    assert(graph_pass(b)->graph->edges.count == 1 && graph_pass(b)->graph->decisions == 1);
+    graph_commit(buffer);
+    graph_begin(buffer, a, producer, generation);
+    [a drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [a setColorStoreAction:MTLStoreActionDontCare atIndex:0];
+    graph_begin(buffer, b, consumer, generation);
+    [b setFragmentTexture:half atIndex:1];
+    [b drawPrimitives:3 vertexStart:0 vertexCount:3];
+    assert(graph_pass(b)->graph->edges.count == 0);
+    producer.colorAttachments[0].storeAction = MTLStoreActionStore;
+    graph_begin(buffer, a, producer, generation);
+    [a drawPrimitives:3 vertexStart:0 vertexCount:3];
+    graph_barrier(buffer);
+    graph_begin(buffer, b, consumer, generation);
+    [b setFragmentTexture:half atIndex:1];
+    [b drawPrimitives:3 vertexStart:0 vertexCount:3];
+    assert(graph_pass(b)->graph->edges.count == 0);
+    mulg_graphics_unity_graph(0, 0);
+    assert(!graph_pass(b) && [graph_report()[@"edges"] count] == 0);
 } return 0; }
