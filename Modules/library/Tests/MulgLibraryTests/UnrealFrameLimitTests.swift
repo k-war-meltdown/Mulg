@@ -28,6 +28,45 @@ import Testing
         }
     }
 
+    @Test func derivedSettingsRoundTrip() throws {
+        try fixture { directory, file in
+            let prefix = "[Other]\nFrameRateLimit=30\n[/Script/My_Project2.CustomGameUserSettings] ; local\nframeratelimit = "
+            let original = Data((prefix + "60.00").utf8)
+            try original.write(to: file)
+            try UnrealFrameLimit.prepare(directory: directory, target: 120)
+            #expect(try Data(contentsOf: file) == Data((prefix + "120.000000").utf8))
+            try UnrealFrameLimit.prepare(directory: directory, target: nil)
+            #expect(try Data(contentsOf: file) == original)
+        }
+    }
+
+    @Test func skipsUnknownAndConflictingSections() throws {
+        try fixture { directory, file in
+            for prefix in ["", "[Other]\n", "[/Script/Project.VideoSettings]\n",
+                           "[/Script/.GameUserSettings]\n", header + "FrameRateLimit=30\n[/Script/P.PGameUserSettings]\n"] {
+                let original = Data((prefix + "FrameRateLimit=60").utf8)
+                try original.write(to: file)
+                try UnrealFrameLimit.prepare(directory: directory, target: 120)
+                #expect(try Data(contentsOf: file) == original)
+                #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(".mulg-frame-limit.json").path))
+            }
+        }
+    }
+
+    @Test func legacyOverrideOnlyRestoresEngineSection() throws {
+        try fixture { directory, file in
+            for section in [header, "[/Script/P.PGameUserSettings]\n"] {
+                let record = directory.appendingPathComponent(".mulg-frame-limit.json")
+                try Data(#"{"original":"60.00","target":120}"#.utf8).write(to: record)
+                try Data((section + "FrameRateLimit=120").utf8).write(to: file)
+                try UnrealFrameLimit.prepare(directory: directory, target: nil)
+                let expected = section == header ? "60.00" : "120"
+                #expect(try Data(contentsOf: file) == Data((section + "FrameRateLimit=" + expected).utf8))
+                #expect(!FileManager.default.fileExists(atPath: record.path))
+            }
+        }
+    }
+
     @Test func respectsRewrites() throws {
         try fixture { directory, file in
             try Data((header + "FrameRateLimit=60.000000").utf8).write(to: file)

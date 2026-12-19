@@ -75,7 +75,20 @@ static int mulg_sleep_microseconds(useconds_t duration) {
     return 0;
 }
 
+static __thread void (*frame_sleep_observer)(const void *);
+
+void mulg_engine_observe_frame_sleep(void (*observer)(const void *)) {
+    frame_sleep_observer = observer;
+}
+
 static int mulg_usleep(useconds_t duration) {
+    // Observe the next tick's cap on the owning thread. Always preserve this
+    // tick's requested sleep, deadline, and the caller's errno.
+    if (frame_sleep_observer && duration > 0 && duration < kSpamDuration) {
+        int saved = errno;
+        frame_sleep_observer(__builtin_return_address(0));
+        errno = saved;
+    }
     if (!atomic_load_explicit(&mulg_throttle_enabled, memory_order_relaxed)
         || duration != kSpamDuration
         || !mulg_engine_is_game_caller(__builtin_return_address(0))) {

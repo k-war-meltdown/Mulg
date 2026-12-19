@@ -39,6 +39,7 @@ public final class EngineCoreModule: GameModule {
     private var lastWarningPublished: ContinuousClock.Instant?
     private let readAheadCancelled = Mutex(false)
     private var audioOutput: GameAudioOutput?
+    private var unrealLimit: FrameLimitChanged?
     #if targetEnvironment(macCatalyst)
     private var fullscreenSceneObserver: NSObjectProtocol?
     #endif
@@ -174,20 +175,34 @@ public final class EngineCoreModule: GameModule {
         // Named workers use the existing interpose. UE can run its game loop
         // on a separate NSThread without ever giving it a pthread name.
         mulg_engine_set_thread_priorities(context.settings.mulg.engine.prioritizeGameThreads)
-        if unreal, context.settings.mulg.engine.prioritizeGameThreads,
-           FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent("uecommandline.txt").path),
+        let ue5 = FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent("uecommandline.txt").path)
+        let liveLimit = !context.launch.isMinimal && context.settings.mulg.engine.isModuleEnabled(.display)
+        if ue5, liveLimit || context.settings.mulg.engine.prioritizeGameThreads,
            mulg_engine_install_unreal_game_thread() {
             try? context.hooks.claim("IOSAppDelegate.MainAppThread:", owner: id, kind: .swizzle)
-            mulg_engine_unreal_game_priority(true)
+            mulg_engine_unreal_game_priority(context.settings.mulg.engine.prioritizeGameThreads)
+            if liveLimit {
+                if !throttle { try? context.hooks.claim("usleep", owner: id, kind: .interpose) }
+                context.events.subscribe(FrameLimitChanged.self) { [weak self, weak context] limit in
+                    guard let self, let context else { return }
+                    self.unrealLimit = limit
+                    self.updateUnrealLimit(context.settings)
+                }
+            }
             context.events.subscribe(WindowVisibilityChanged.self) { change in
                 mulg_engine_unreal_game_visible(change.visible)
             }
-            context.events.subscribe(SettingsChanged.self) { change in
+            context.events.subscribe(SettingsChanged.self) { [weak self] change in
+                self?.updateUnrealLimit(change.new)
                 if change.old.mulg.engine.prioritizeGameThreads != change.new.mulg.engine.prioritizeGameThreads {
                     mulg_engine_unreal_game_priority(change.new.mulg.engine.prioritizeGameThreads)
                 }
             }
-            context.events.subscribe(GameClosing.self) { _ in mulg_engine_unreal_game_priority(false) }
+            context.events.subscribe(GameClosing.self) { [weak self] _ in
+                self?.unrealLimit = nil
+                mulg_engine_unreal_frame_shutdown()
+                mulg_engine_unreal_game_priority(false)
+            }
         }
         if context.settings.mulg.engine.prioritizeGameThreads {
             try? context.hooks.claim("pthread_setname_np (frame-critical game threads to performance-core QoS)", owner: id, kind: .interpose)
@@ -229,6 +244,17 @@ public final class EngineCoreModule: GameModule {
                 }
             }
         }
+    }
+
+    // Display publishes the actual window's refresh, power and background
+    // limits. Toggling uncapping alone may leave that published cap unchanged.
+    private func updateUnrealLimit(_ settings: GameSettings) {
+        guard let limit = unrealLimit else { return }
+        let enabled = settings.mulg.engine.isModuleEnabled(.display) &&
+            (settings.mulg.display.uncapFrameRate || ResolutionMode(setting: settings.resolution) == .display)
+        let ceiling = limit.framesPerSecond > 0 ? limit.framesPerSecond : limit.refreshRate
+        let target = min(ceiling, limit.refreshRate, 1000)
+        mulg_engine_unreal_frame_rate(enabled && target > 60 ? Int32(target) : 0)
     }
 
     public func activate(_ context: ModuleContext) {

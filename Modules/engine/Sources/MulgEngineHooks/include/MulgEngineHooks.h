@@ -227,6 +227,11 @@ void mulg_engine_set_thread_priorities(BOOL enabled);
 BOOL mulg_engine_install_unreal_game_thread(void);
 void mulg_engine_unreal_game_visible(BOOL visible);
 void mulg_engine_unreal_game_priority(BOOL enabled);
+/// Active display target. Zero releases the live override, shutdown stops engine calls.
+void mulg_engine_unreal_frame_rate(int32_t target);
+void mulg_engine_unreal_frame_shutdown(void);
+/// Installed only for the lifetime of the calling UE game thread.
+void mulg_engine_observe_frame_sleep(void (*_Nullable observer)(const void *caller));
 unsigned mulg_engine_prioritized_thread_count(void);
 /// Raised workers allowed for `fastCores` (fast cores - 2, at least 0); -1 when unknown (no limit).
 int mulg_engine_worker_budget(int fastCores);
