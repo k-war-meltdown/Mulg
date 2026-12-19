@@ -33,9 +33,15 @@ static NSString *mulg_gpu_name(id self, SEL _cmd) {
 }
 
 static void install_gpu_class(__unsafe_unretained Class cls) {
-    if (cls && mulg_swizzle_checked_owned("identity", cls, @selector(name), (IMP)mulg_gpu_name,
-                                        NULL, @encode(id), @[]) == MulgSwizzleResultReplaced) {
+    // Metal metrics periodically enumerates devices while the game is rendering.
+    // Cache successful installation on the concrete class, never on a raw address.
+    // Subclass overrides and previously unsuccessful discoveries still get checked.
+    static char installed;
+    if (!cls || objc_getAssociatedObject(cls, &installed)) return;
+    if (mulg_swizzle_checked_owned("identity", cls, @selector(name), (IMP)mulg_gpu_name,
+                                   NULL, @encode(id), @[]) == MulgSwizzleResultReplaced) {
         atomic_store(&installed_gpu_name, 1);
+        objc_setAssociatedObject(cls, &installed, @YES, OBJC_ASSOCIATION_RETAIN);
     }
 }
 

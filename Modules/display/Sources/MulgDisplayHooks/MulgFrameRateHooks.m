@@ -27,6 +27,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -86,6 +87,16 @@ static CAFrameRateRange requested(CADisplayLink *link) {
 @implementation MulgLinkCadence
 @end
 
+// Shared by the link and its proxy. Never retain the game's target from the
+// association, and don't take the config lock on the pacer thread every tick.
+@interface MulgUnrealPacerState : NSObject {
+@public
+    _Atomic(bool) _unlocked;
+}
+@end
+@implementation MulgUnrealPacerState
+@end
+
 static BOOL deliver_tick(MulgLinkCadence *cadence, CFTimeInterval timestamp) {
     int fps = atomic_load_explicit(&cadence->_targetFPS, memory_order_relaxed);
     // Only the callback touches the phase. Use actual timestamps so dropped
@@ -106,9 +117,10 @@ static BOOL deliver_tick(MulgLinkCadence *cadence, CFTimeInterval timestamp) {
 typedef struct {
     CAFrameRateRange range;
     int cadenceFPS;
+    BOOL unlockedPacer;
 } MulgLinkPolicy;
 
-static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink) {
+static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink, BOOL unrealPacer) {
     int throttle = atomic_load(&mulg_throttle_fps);
     if (throttle > 0) {
         return (MulgLinkPolicy){ .range = CAFrameRateRangeMake(1, (float)throttle, (float)throttle) };
@@ -121,9 +133,14 @@ static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink) {
     // UE's FIOSFramePacer uses the link timestamps to signal the render
     // thread. Never skip or synthesize its callbacks. When the fixed panel
     // cannot divide down to the target, let Metal enforce the present cap.
-    if (config.uncapFrameRate && target > 60 && objc_getAssociatedObject(link, &kUnrealPacerKey)) {
-        int ticks = hz > target && hz % target != 0 ? hz : target;
-        return (MulgLinkPolicy){ .range = CAFrameRateRangeMake(1, (float)ticks, (float)ticks) };
+    if (unrealPacer && config.uncapFrameRate && target > 60 && (!hz || hz >= target)) {
+        // Pick the slowest native cadence at or above the target. On a
+        // high-refresh panel this avoids waking the engine at every scanout.
+        float ticks = hz > target ? (float)hz / (hz / target) : (float)target;
+        // A 1 Hz floor lets the compositor keep delivering 60 callbacks even
+        // when UE's render thread waits for 120. Keep native ticks available
+        // on a non-divisible display and leave the visible cap to Metal.
+        return (MulgLinkPolicy){ .range = CAFrameRateRangeMake((float)target, ticks, ticks), .unlockedPacer = YES };
     }
     if (gameLink && config.uncapFrameRate && config.capAtTarget && target > 60
         && target < hz && target > hz / 2) {
@@ -142,7 +159,8 @@ static MulgLinkPolicy effective(CADisplayLink *link, BOOL gameLink) {
 static __thread int mulg_applying = 0;
 static void apply(CADisplayLink *link, BOOL creating) {
     MulgLinkCadence *cadence = objc_getAssociatedObject(link, &kCadenceKey);
-    MulgLinkPolicy policy = effective(link, cadence != nil);
+    MulgUnrealPacerState *pacer = objc_getAssociatedObject(link, &kUnrealPacerKey);
+    MulgLinkPolicy policy = effective(link, cadence != nil, pacer != nil);
     if (creating && policy.range.maximum == 0 && policy.range.preferred == 0) return;
     // A native setter may finish after a newer game request or visibility update.
     // Reconcile outside shared locks so the last native write cannot leave stale rules.
@@ -151,8 +169,10 @@ static void apply(CADisplayLink *link, BOOL creating) {
         @try { ((SetFrameRateRange)previous_set_range)(link, @selector(setPreferredFrameRateRange:), policy.range); }
         @finally { mulg_applying -= 1; }
         if (cadence) atomic_store_explicit(&cadence->_targetFPS, policy.cadenceFPS, memory_order_relaxed);
-        MulgLinkPolicy latest = effective(link, cadence != nil);
-        if (latest.cadenceFPS == policy.cadenceFPS && CAFrameRateRangeIsEqualToRange(latest.range, policy.range)) return;
+        if (pacer) atomic_store_explicit(&pacer->_unlocked, policy.unlockedPacer, memory_order_relaxed);
+        MulgLinkPolicy latest = effective(link, cadence != nil, pacer != nil);
+        if (latest.cadenceFPS == policy.cadenceFPS && latest.unlockedPacer == policy.unlockedPacer
+            && CAFrameRateRangeIsEqualToRange(latest.range, policy.range)) return;
         policy = latest;
     }
 }
@@ -189,6 +209,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
     id _target;
     SEL _selector;
     BOOL _drivesFrames;
+    MulgUnrealPacerState *_unrealPacer;
     MulgLinkCadence *_cadence;
 }
 @end
@@ -198,6 +219,13 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 // tick before the game's frame. Build 865 required proof that this link presented the frame;
 // Unity presents on its render thread, so that proof never came for Genshin.
 - (void)tick:(CADisplayLink *)link {
+    // FIOSFramePacer's dedicated run loop only signals other threads. Its
+    // tick cannot deliver main-thread input or own the RHI thread's frame.
+    // Forward the original link once, without a frame context per refresh.
+    if (_unrealPacer && atomic_load_explicit(&_unrealPacer->_unlocked, memory_order_relaxed) && !pthread_main_np()) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_target, _selector, link);
+        return;
+    }
     CFTimeInterval start = 0;
     if (_cadence) {
         if (atomic_load_explicit(&_cadence->_targetFPS, memory_order_relaxed)) {
@@ -225,7 +253,7 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 
 static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
     MulgLinkCadence *cadence = nil;
-    BOOL unrealPacer = NO;
+    MulgUnrealPacerState *unrealPacer = nil;
     // Build 864: every link with a target goes through the proxy, which sends the selector with
     // objc_msgSend exactly as CADisplayLink does (forwarding targets included). Build 871 only
     // proxied one-argument callbacks; Unity's takes none, so Genshin's frames lost the proxy.
@@ -237,9 +265,12 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
         // A callback taking the link may simulate from targetTimestamp - timestamp
         // and must keep the system's actual callback interval and metadata.
         Method callback = class_getInstanceMethod(object_getClass(target), selector);
-        unrealPacer = callback && object_getClass(target) == objc_lookUpClass("FIOSFramePacer")
+        if (callback && object_getClass(target) == objc_lookUpClass("FIOSFramePacer")
             && selector == @selector(signal:) && method_getNumberOfArguments(callback) == 3
-            && mulg_engine_is_game_caller((const void *)method_getImplementation(callback));
+            && mulg_engine_is_game_caller((const void *)method_getImplementation(callback))) {
+            unrealPacer = [MulgUnrealPacerState new];
+            proxy->_unrealPacer = unrealPacer;
+        }
         if (callback && method_getNumberOfArguments(callback) == 2 &&
             mulg_engine_is_game_caller((const void *)method_getImplementation(callback))) {
             cadence = [MulgLinkCadence new];
@@ -250,7 +281,7 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
     }
     CADisplayLink *link = ((DisplayLinkFactory)previous_factory)(cls, _cmd, target, selector);
     if (link != nil) {
-        if (unrealPacer) objc_setAssociatedObject(link, &kUnrealPacerKey, @YES, OBJC_ASSOCIATION_RETAIN);
+        if (unrealPacer) objc_setAssociatedObject(link, &kUnrealPacerKey, unrealPacer, OBJC_ASSOCIATION_RETAIN);
         if (cadence) objc_setAssociatedObject(link, &kCadenceKey, cadence, OBJC_ASSOCIATION_RETAIN);
         os_unfair_lock_lock(&mulg_links_lock);
         [mulg_links addObject:link];

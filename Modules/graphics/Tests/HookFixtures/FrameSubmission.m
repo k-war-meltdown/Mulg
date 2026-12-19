@@ -208,11 +208,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         assert(mulg_graphics_current_config().renderPercent == 50);
         // Repeated reads and uncapped pacing must not reacquire the shared
         // settings lock after the thread has obtained its first snapshot.
+        AuditDrawable *uncapped = acquire(main, @selector(nextDrawable));
         alarm(3);
         os_unfair_lock_lock(&mulg_config_lock);
         for (int i = 0; i < 2000; i++) {
             assert(mulg_graphics_current_config().renderPercent == 50);
-            assert(mulg_graphics_pace(nil, 0.125, NO) == 0.125);
+            assert(mulg_graphics_pace(uncapped, 0.125, NO) == 0.125);
         }
         os_unfair_lock_unlock(&mulg_config_lock);
         alarm(0);
@@ -294,15 +295,16 @@ int main(int argc, char **argv) { @autoreleasepool {
             assert(collisions.count < 128);
         }
         MulgBufferPresent *one = [MulgBufferPresent new];
+        MulgBufferPresent *single = nil;
         hold_present(owner, one);
         // An unrelated commit must not acquire the shared table lock. Bound a
         // regression to this standalone process rather than hanging the runner.
         alarm(3);
         os_unfair_lock_lock(&present_slots_lock);
-        assert(take_presents(unrelated) == nil);
+        assert(take_presents(unrelated, &single) == nil && !single);
         os_unfair_lock_unlock(&present_slots_lock);
         alarm(0);
-        assert([take_presents(owner) isEqual:@[one]]);
+        assert(take_presents(owner, &single) == nil && single == one);
         assert(atomic_load(&present_slot_mask) == 0);
         NSMutableArray *expected = [NSMutableArray new];
         // Includes overflow: address filtering must preserve cross-storage order.
@@ -312,19 +314,20 @@ int main(int argc, char **argv) { @autoreleasepool {
             hold_present(owner, request);
         }
         assert(atomic_load(&pending_presents) == kPresentSlots + 1);
-        assert(take_presents(unrelated) == nil && take_presents(nil) == nil);
+        assert(take_presents(unrelated, &single) == nil && !single);
+        assert(take_presents(nil, &single) == nil && !single);
         // Simulate a stale address hint. It cannot override actual weak identity.
         os_unfair_lock_lock(&present_slots_lock);
         uintptr_t saved = present_slot_addresses[0];
         present_slot_addresses[0] = address(unrelated);
         publish_present_mask();
         os_unfair_lock_unlock(&present_slots_lock);
-        assert(take_presents(unrelated) == nil);
+        assert(take_presents(unrelated, &single) == nil && !single);
         os_unfair_lock_lock(&present_slots_lock);
         present_slot_addresses[0] = saved;
         publish_present_mask();
         os_unfair_lock_unlock(&present_slots_lock);
-        assert([take_presents(owner) isEqual:expected]);
+        assert([take_presents(owner, &single) isEqual:expected] && !single);
         assert(atomic_load(&pending_presents) == 0 && atomic_load(&overflow_presents) == 0);
         for (int i = 0; i < kPresentSlots; i++) assert(present_slot_addresses[i] == 0);
 
@@ -340,7 +343,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         present_slot_addresses[0] = address(unrelated);
         publish_present_mask();
         os_unfair_lock_unlock(&present_slots_lock);
-        assert(take_presents(unrelated) == nil && atomic_load(&pending_presents) == 1);
+        assert(take_presents(unrelated, &single) == nil && !single && atomic_load(&pending_presents) == 1);
         reap_abandoned_presents();
         assert(!orphanDrawable && atomic_load(&pending_presents) == 0 && present_slot_addresses[0] == 0);
         assert(atomic_load(&present_slot_mask) == 0);
@@ -355,7 +358,8 @@ int main(int argc, char **argv) { @autoreleasepool {
             dispatch_apply(buffers.count, workers, ^(size_t i) { hold_present(buffers[i], requests[i]); });
             assert(atomic_load(&pending_presents) == buffers.count);
             dispatch_apply(buffers.count, workers, ^(size_t i) {
-                assert([take_presents(buffers[i]) isEqual:@[requests[i]]]);
+                MulgBufferPresent *item = nil;
+                assert(!take_presents(buffers[i], &item) && item == requests[i]);
             });
             assert(atomic_load(&pending_presents) == 0 && atomic_load(&overflow_presents) == 0);
             assert(atomic_load(&present_slot_mask) == 0);
@@ -560,6 +564,50 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         [frame presentAfterMinimumDuration:minimum];
         assert(frame.lastDuration == minimum);
+        // The UE cap owns matching holds across monitor and target changes.
+        // Its RHI thread should not create a second frame-start event.
+        config.unrealPacing = 1;
+        int starts = frameStarts;
+        const int panels[] = {75, 90, 100, 119, 120, 144, 165, 180, 240, 360, 500};
+        const int targets[] = {72, 90, 116, 120, 144, 165, 240};
+        for (int p = 0; p < sizeof panels / sizeof *panels; p++) {
+            int hz = panels[p];
+            for (int t = 0; t < sizeof targets / sizeof *targets; t++) {
+                int fps = MIN(hz, targets[t]);
+                config.refreshPeriod = 1.0 / hz;
+                config.refreshesPerFrame = fps == hz ? 0 : (double)hz / fps;
+                mulg_graphics_set_unlocked_frame_duration(1.0 / fps);
+                mulg_graphics_configure(config);
+                int refreshes = 0;
+                for (int i = 0; i < fps; i++) {
+                    [frame presentAfterMinimumDuration:1.0 / fps];
+                    refreshes += (int)ceil(frame.lastDuration * hz);
+                }
+                assert(refreshes == hz && frameStarts == starts);
+            }
+        }
+        config.refreshPeriod = 1.0 / 165; config.refreshesPerFrame = 165.0 / 120;
+        mulg_graphics_set_unlocked_frame_duration(minimum);
+        mulg_graphics_configure(config);
+        AuditBuffer *ue = [AuditBuffer new];
+        AuditDrawable *ueFrame = discover_drawable(acquire(main, @selector(nextDrawable)));
+        [ue presentDrawable:ueFrame afterMinimumDuration:minimum];
+        [ue commit];
+        assert(ue.commits == 1 && !ue.completions.count && frameStarts == starts);
+        assert(!objc_getAssociatedObject(ueFrame, &kJITFrameKey));
+        AuditDrawable *other = acquire([CAMetalLayer layer], @selector(nextDrawable));
+        [other presentAfterMinimumDuration:minimum];
+        assert(other.lastDuration == minimum);
+        [frame presentAfterMinimumDuration:0.125];
+        assert(frame.lastDuration == 0.125);
+        config.variableRefresh = 1;
+        mulg_graphics_configure(config);
+        [frame presentAfterMinimumDuration:minimum];
+        assert(fabs(frame.lastDuration - minimum) < 1e-9);
+        config.refreshPeriod = 1.0 / 180; config.refreshesPerFrame = 1.5;
+        config.variableRefresh = 0;
+        config.unrealPacing = 0;
+        mulg_graphics_configure(config);
         [frame presentAfterMinimumDuration:0.125];
         assert(frame.lastDuration == 0.125);
         assert(mulg_graphics_pace(frame, CACurrentMediaTime() + 1, YES) > CACurrentMediaTime());

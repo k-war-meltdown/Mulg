@@ -171,8 +171,24 @@ public final class EngineCoreModule: GameModule {
             try? context.hooks.claim("usleep", owner: id, kind: .interpose)
         }
 
-        // Interposed at load time; only threads named while this is on are raised.
+        // Named workers use the existing interpose. UE can run its game loop
+        // on a separate NSThread without ever giving it a pthread name.
         mulg_engine_set_thread_priorities(context.settings.mulg.engine.prioritizeGameThreads)
+        if unreal, context.settings.mulg.engine.prioritizeGameThreads,
+           FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent("uecommandline.txt").path),
+           mulg_engine_install_unreal_game_thread() {
+            try? context.hooks.claim("IOSAppDelegate.MainAppThread:", owner: id, kind: .swizzle)
+            mulg_engine_unreal_game_priority(true)
+            context.events.subscribe(WindowVisibilityChanged.self) { change in
+                mulg_engine_unreal_game_visible(change.visible)
+            }
+            context.events.subscribe(SettingsChanged.self) { change in
+                if change.old.mulg.engine.prioritizeGameThreads != change.new.mulg.engine.prioritizeGameThreads {
+                    mulg_engine_unreal_game_priority(change.new.mulg.engine.prioritizeGameThreads)
+                }
+            }
+            context.events.subscribe(GameClosing.self) { _ in mulg_engine_unreal_game_priority(false) }
+        }
         if context.settings.mulg.engine.prioritizeGameThreads {
             try? context.hooks.claim("pthread_setname_np (frame-critical game threads to performance-core QoS)", owner: id, kind: .interpose)
         }

@@ -24,9 +24,9 @@ struct FrameInputTests {
 struct ThreadPriorityTests {
     @Test("Render and per-frame worker threads are recognised by name; loading threads are not")
     func roles() {
-        let render = ["UnityGfxDeviceWorker", "UnityMultiRenderingThread", "RenderThread 1", "RHIThread", "RHISubmissionThread"]
+        let render = ["GameThread", "UnityGfxDeviceWorker", "UnityMultiRenderingThread", "RenderThread 1", "RHIThread", "RHISubmissionThread"]
         let workers = ["Job.Worker 0", "Job.Worker 13", "TaskGraphThreadHP 2", "TaskGraphThreadNP 0", "Foreground Worker #1"]
-        let others = ["Background Job.Worker 3", "Background Worker #0", "TaskGraphThreadBP 1", "Loading.AsyncRead",
+        let others = ["GameThreadHelper", "Background Job.Worker 3", "Background Worker #0", "TaskGraphThreadBP 1", "Loading.AsyncRead",
                       "Loading.PreloadManager", "UnityMain", "com.apple.main-thread", "AudioMixer", ""]
         for name in render { #expect(mulg_engine_thread_role(name) == .render, "\(name)") }
         for name in workers { #expect(mulg_engine_thread_role(name) == .worker, "\(name)") }

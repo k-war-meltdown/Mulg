@@ -41,6 +41,8 @@ typedef struct {
     int justInTimeFrameStart;
     /// Without Vsync, enforce the absolute cap before presentation instead of relying on scanout.
     int vsyncDisabled;
+    /// UE's dedicated iOS pacer is active with a high frame-rate unlock.
+    int unrealPacing;
 } MulgGraphicsConfig;
 
 /// Receives presentation events. `upscale:into:commandBuffer:` runs on the game's render thread

@@ -32,6 +32,7 @@ owns:
   - 'UIView.layoutSubviews (main-thread viewport geometry publication)'
   - dyld_get_active_platform
   - pthread_setname_np (frame-critical game threads to performance-core QoS; game callers only)
+  - 'IOSAppDelegate.MainAppThread: (visible UE5 game loop QoS for game-owned delegates)'
   - open, stat, lstat, access, rename, unlink, mkdir, rmdir, opendir, fopen, statfs, statvfs (explicitly linked game path and capacity adapters; native framework imports retained)
   - usleep (sleep-spam throttle, opt-in blockSleepSpamming; plain pass-through when off)
   - 'VSSubscriptionRegistrationCenter.setCurrentSubscription: (no-op on the Mac; some games crash calling it; private class)'

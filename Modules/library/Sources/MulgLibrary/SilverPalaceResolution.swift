@@ -1,5 +1,6 @@
 #if os(macOS) && !targetEnvironment(macCatalyst)
 import Foundation
+import MachO
 import MulgContracts
 
 /// Let Unreal size its own attachments while UIKit retains the working menu scale.
@@ -148,7 +149,136 @@ public enum UnrealResolution {
         return target > 60 ? target : nil
     }
 
-    private static func rateBlock(_ target: Int) -> String {
+    // Keep every emitted variant recognisable on downgrade to a smaller CPU,
+    // disabling thread priority, or a recovery launch.
+    enum Scheduling: CaseIterable {
+        case legacy, parallel, expanded
+
+        static func select(fast: Int, active: Int, silver: Bool) -> Self {
+            guard fast >= 4, active >= 6 else { return .legacy }
+            // Only Silver Palace has been checked for the paired startup overrides.
+            // Reserve three fast cores for the game, render and RHI threads.
+            // Only request the extra lane when three foreground workers fit
+            // alongside those threads and two more cores are available for IO.
+            // Keep the platform's wider pool on machines with more free lanes.
+            let available = min(fast, active - 2) - 3
+            return silver && available == 3 ? .expanded : .parallel
+        }
+
+        var commands: String {
+            guard self != .legacy else { return "" }
+            let parallel = """
+            ios.UseHighQoSForPerformanceThreads=1
+            r.MeshDrawCommands.ParallelPassSetup=1
+            r.MeshDrawCommands.CacheMultithreaded=1
+            r.RHICmd.ParallelTranslate.Enable=1
+
+            """
+            guard self == .expanded else { return parallel }
+            return parallel + """
+            TaskGraph.ConfiguredNumForegroundWorkers=3
+            TaskGraph.ConfiguredNumBackgroundWorkers=2
+
+            """
+        }
+    }
+
+    // Reserve a fast lane each for game, render and RHI, plus three for
+    // recording independent passes. Leave headroom for streaming and the OS.
+    static func canParallelizeMobile(fast: Int, active: Int) -> Bool {
+        fast >= 6 && active >= 8
+    }
+
+    // Engine forks ship different sets of console variables. Require evidence
+    // of both controls before changing either one. Only inspect the mapped
+    // string table, never copy or search the entire executable at game launch.
+    static func hasMobileRenderControls(in image: Data) -> Bool {
+        guard image.startIndex == 0, let commands = try? MachOImage.loadCommands(in: image) else { return false }
+        let header = MemoryLayout<segment_command_64>.size
+        let stride = MemoryLayout<section_64>.size
+        for segment in commands where segment.command == UInt32(LC_SEGMENT_64) && segment.size >= header {
+            let count = Int(image.uint32(at: segment.offset + 64))
+            guard count <= (segment.size - header) / stride else { return false }
+            for index in 0..<count {
+                let section = segment.offset + header + index * stride
+                guard image[section..<(section + 16)].starts(with: "__ustring\0".utf8),
+                      image[(section + 16)..<(section + 32)].starts(with: "__TEXT\0".utf8) else { continue }
+                let start = Int(image.uint32(at: section + 48))
+                let size = image.uint64(at: section + 40)
+                guard size > 0, size <= 32 * 1024 * 1024, start <= image.count,
+                      Int(size) <= image.count - start else { return false }
+                let range = start..<(start + Int(size))
+                return RenderWork.parallelMobile.commands.split(separator: "\n").allSatisfy { line in
+                    let name = String(line.prefix { $0 != "=" }) + "\0"
+                    guard let key = name.data(using: .utf16LittleEndian) else { return false }
+                    return image.range(of: key, in: range) != nil
+                }
+            }
+        }
+        return false
+    }
+
+    private static func supportsMobileRenderWork(_ bundle: URL) -> Bool {
+        guard let executable = Bundle(url: bundle)?.executableURL?.resolvingSymlinksInPath(),
+              executable.deletingLastPathComponent().path == bundle.resolvingSymlinksInPath().path,
+              (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let image = try? Data(contentsOf: executable, options: .alwaysMapped) else { return false }
+        return hasMobileRenderControls(in: image)
+    }
+
+    private enum RenderWork: CaseIterable {
+        case standard, parallelMobile
+
+        var commands: String {
+            guard self == .parallelMobile else { return "" }
+            // Mobile RDG has its own gate. Let UE choose eligible passes and
+            // honor the platform's execution mode. Keep serial command lists
+            // from pulling parallel translation jobs back onto the RHI thread.
+            return """
+            r.RDG.ParallelMobile=1
+            r.RHICmd.ParallelTranslate.CombineSingleAndParallel=0
+
+            """
+        }
+    }
+
+    private static func fastCoreCount() -> Int {
+        func read(_ key: String) -> Int {
+            var value: Int32 = 0
+            var size = MemoryLayout.size(ofValue: value)
+            return sysctlbyname(key, &value, &size, nil, 0) == 0 ? Int(value) : 0
+        }
+        let levels = read("hw.nperflevels")
+        guard (2...8).contains(levels) else { return 0 }
+        return (0..<(levels - 1)).reduce(0) { $0 + read("hw.perflevel\($1).physicalcpu") }
+    }
+
+    private enum Pacing: CaseIterable {
+        case original, native, previousSleep, overlap
+
+        var commands: String {
+            // The iOS pacer divides maximumFramesPerSecond by rhi.SyncInterval.
+            // Two refreshes at the reported 120 Hz would still restrict UE to 60.
+            // Keep VSync and let t.MaxFPS and the Metal cap enforce the chosen rate.
+            guard self != .original else { return "" }
+            let native = "rhi.SyncInterval=1\nrhi.SyncAllowEarlyKick=1\n"
+            switch self {
+            case .previousSleep:
+                // Read-only migration of the first pacing build. Its extra
+                // deadline consistently missed the intended frame budget.
+                return native + "t.FramePacing.SleepForFrameRemainder=1\n"
+            case .overlap:
+                // Let the game prepare N+1 while the renderer finishes N.
+                // Sync at the render thread instead of waiting for a GPU flip.
+                return native + "r.OneFrameThreadLag=1\nr.GTSyncType=0\n"
+            default:
+                return native
+            }
+        }
+    }
+
+    private static func rateBlock(_ target: Int, _ scheduling: Scheduling, _ pacing: Pacing,
+                                  _ work: RenderWork = .standard) -> String {
         // UE's iOS pacer and engine tick limiter are independent. Avoid fixed
         // time steps, which would change simulation speed on slower hardware.
         rateStart + """
@@ -162,7 +292,7 @@ public enum UnrealResolution {
         t.MaxFPS=\(target)
         rhi.Metal.PresentFramePacing=0
 
-        """ + rateEnd
+        """ + pacing.commands + scheduling.commands + work.commands + rateEnd
     }
 
     /// Called under the launch lease. Preserve unrelated bytes and skip ambiguous
@@ -189,7 +319,16 @@ public enum UnrealResolution {
         // Each override can be restored independently even if the other file
         // is missing, read-only or was rewritten by the game.
         do {
-            try prepareEngine(directory: directory, identifier: identifier, size: size, target: target)
+            let ue5 = files.fileExists(atPath: bundleURL.appendingPathComponent("uecommandline.txt").path)
+            let tune = target != nil && settings.mulg.engine.prioritizeGameThreads && ue5
+            let fast = tune ? fastCoreCount() : 0
+            let active = tune ? ProcessInfo.processInfo.activeProcessorCount : 0
+            let scheduling: Scheduling = tune ? .select(fast: fast, active: active,
+                silver: identifier == SilverPalaceResolution.identifier) : .legacy
+            try prepareEngine(directory: directory, identifier: identifier, size: size, target: target,
+                              scheduling: scheduling, nativePacing: ue5, allowOverlap: !settings.mulg.display.lowLatency,
+                              parallelMobile: canParallelizeMobile(fast: fast, active: active)
+                                && supportsMobileRenderWork(bundleURL))
         } catch {
             try? UnrealFrameLimit.prepare(directory: directory, target: target)
             throw error
@@ -197,14 +336,35 @@ public enum UnrealResolution {
         try UnrealFrameLimit.prepare(directory: directory, target: target)
     }
 
-    private static func prepareEngine(directory: URL, identifier: String,
-                                      size: (width: Int, height: Int)?, target: Int?) throws {
+    static func prepareEngine(directory: URL, identifier: String,
+                              size: (width: Int, height: Int)?, target: Int?, scheduling: Scheduling,
+                              nativePacing: Bool = true, allowOverlap: Bool = false, parallelMobile: Bool = false) throws {
         let files = FileManager.default
         let file = directory.appendingPathComponent("Engine.ini")
         let silver = identifier == SilverPalaceResolution.identifier
-        let requested = (size.map { block(width: $0.width, height: $0.height, silver: silver) } ?? "")
-            + (target.map(rateBlock) ?? "")
+        func request(existing: String) -> String {
+            let resolution = size.map { block(width: $0.width, height: $0.height, silver: silver) } ?? ""
+            guard let target else { return resolution }
+            // Preserve explicit overrides outside the managed block. A custom
+            // worker count should not turn off the independent pacer fix.
+            func customized(_ commands: String) -> Bool {
+                commands.split(separator: "\n").contains { line in
+                    existing.localizedCaseInsensitiveContains(String(line.prefix { $0 != "=" }))
+                }
+            }
+            let policy: Scheduling = customized(scheduling.commands) ? .legacy : scheduling
+            guard nativePacing else { return resolution + rateBlock(target, policy, .original) }
+            var pacing: Pacing = allowOverlap && policy != .legacy ? .overlap : .native
+            if customized(pacing.commands) {
+                pacing = customized(Pacing.native.commands) ? .original : .native
+            }
+            let useParallel = parallelMobile && policy != .legacy
+                && !customized(RenderWork.parallelMobile.commands)
+                && !customized("r.RDG.ParallelExecute\nr.RDG.ImmediateMode\nr.RHICmdBypass")
+            return resolution + rateBlock(target, policy, pacing, useParallel ? .parallelMobile : .standard)
+        }
         guard files.fileExists(atPath: file.path) else {
+            let requested = request(existing: "")
             if !requested.isEmpty { try Data(requested.utf8).write(to: file, options: .withoutOverwriting) }
             return
         }
@@ -212,16 +372,21 @@ public enum UnrealResolution {
         guard values.isSymbolicLink == false, values.isRegularFile == true,
               let count = values.fileSize, count <= 4 * 1024 * 1024 else { return }
         let original = try Data(contentsOf: file)
-        guard var content = String(data: original, encoding: .utf8), !content.contains("\0") else { return }
+        guard var content = String(validating: original, as: UTF8.self), !content.contains("\0") else { return }
         let emptyMarker = "; Mulg restore empty Engine.ini\n"
         var restoreEmpty = original.isEmpty
         if let begin = content.range(of: rateStart) {
             guard let finish = content.range(of: rateEnd, range: begin.upperBound..<content.endIndex) else { return }
             let body = content[begin.upperBound..<finish.lowerBound]
             restoreEmpty = body.hasPrefix(emptyMarker)
+            let existing = rateStart + String(body.dropFirst(restoreEmpty ? emptyMarker.count : 0)) + rateEnd
             guard let line = body.split(separator: "\n").first(where: { $0.hasPrefix("t.MaxFPS=") }),
                   let fps = Int(line.dropFirst("t.MaxFPS=".count)), (61...1000).contains(fps),
-                  rateStart + String(body.dropFirst(restoreEmpty ? emptyMarker.count : 0)) + rateEnd == rateBlock(fps)
+                  Scheduling.allCases.contains(where: { policy in
+                      Pacing.allCases.contains { pacing in
+                          RenderWork.allCases.contains { existing == rateBlock(fps, policy, pacing, $0) }
+                      }
+                  })
             else { return }
             content.removeSubrange(begin.lowerBound..<finish.upperBound)
         }
@@ -244,6 +409,7 @@ public enum UnrealResolution {
             content.removeSubrange(begin.lowerBound..<finish.upperBound)
         }
         guard !content.contains("; Mulg Unreal resolution ") else { return }
+        let requested = request(existing: content)
         let first = size == nil ? rateStart : start
         let managed = restoreEmpty ? requested.replacingOccurrences(of: first, with: first + emptyMarker) : requested
         let updated = Data((content + managed).utf8)

@@ -198,9 +198,14 @@ class MulgGame: BaseApp {
                 let recovery = LaunchEnvironment.needsMinimalRecovery(
                     marker: store.paths.safeModeMarker(for: bundleIdentifier), settings: launchSettings)
                 do {
+                    // UE reads its engine ceiling once, before the game window
+                    // exists. Don't let a slower launcher screen pin a game
+                    // opened or moved onto another connected display. The
+                    // display link and Metal follow the actual window live.
+                    let maximum = NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60
                     try UnrealResolution.prepare(root: dataRoot, bundleURL: appURL,
                                                  settings: launchSettings, recovery: recovery,
-                                                 displayMaximum: NSScreen.main?.maximumFramesPerSecond ?? 60)
+                                                 displayMaximum: maximum)
                 } catch {
                     // A read-only config must not prevent a normal launch.
                     Log.shared.error(error)
