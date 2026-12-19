@@ -77,6 +77,16 @@ public enum BundledKeymaps {
         return seedContexts(bundleIdentifier, selected: selected, selectedFile: current.file, store: store) || wrote
     }
 
+    // Older saved maps use GitHub blob links. Match the same keymap path so
+    // switching to repository-ID links does not seed a duplicate context.
+    static func sameSource(_ saved: String?, _ bundled: String?) -> Bool {
+        if saved == bundled { return true }
+        let prefix = "https://api.github.com/repositories/541245403/contents/"
+        guard let saved, let bundled, bundled.hasPrefix(prefix),
+              saved.hasPrefix("https://github.com/") else { return false }
+        return saved.hasSuffix("/keymaps/blob/master/" + bundled.dropFirst(prefix.count))
+    }
+
     private static func seedContexts(_ bundleIdentifier: String, selected: KeymappingData,
                                      selectedFile: URL, store: KeymapStore) -> Bool {
         guard bundleIdentifier == "com.HoYoverse.Nap",
@@ -88,7 +98,7 @@ public enum BundledKeymaps {
             map.bundleIdentifier = bundleIdentifier
             // The just-seeded default already holds the Hollow context; don't duplicate it.
             let file = selected.mulgControlProfile?.context == map.mulgControlProfile?.context
-                && selected.mulgControlProfile?.sourceURL == map.mulgControlProfile?.sourceURL
+                && sameSource(selected.mulgControlProfile?.sourceURL, map.mulgControlProfile?.sourceURL)
                 ? selectedFile : store.keymapFile(named: "ZZZ - \(context)")
             if !FileManager.default.fileExists(atPath: file.path) {
                 guard store.write(map, to: file) == nil else { continue }

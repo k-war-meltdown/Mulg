@@ -30,4 +30,6 @@ The maintainer reviews and approves pull requests before they merge.
 
 ## License
 
-[GPL-3.0 host](Host/LICENSE) · [AGPL-3.0 PlayTools-derived modules](Runtime/LICENSE) · [Upstream credits](CREDITS.md)
+Mulg is owned and maintained by [@k-war-meltdown](https://github.com/k-war-meltdown).
+
+[Licensing by component](LICENSE.md) · [Credits](CREDITS.md)
