@@ -5,6 +5,7 @@ enum UnrealFrameLimit {
     private struct Override: Codable {
         let original: String
         let target: Int
+        let section: String?
     }
 
     /// The caller holds the launch lease and has checked the path down to IOS.
@@ -39,8 +40,14 @@ enum UnrealFrameLimit {
 
         // UE may change decimal formatting or reset the limit on shutdown.
         // Reapply a reset on launch. Retain any genuinely new in-game choice.
-        guard let range = limitRange(in: text), let current = positiveLimit(String(text[range])) else {
+        guard let (section, range) = limitEntry(in: text),
+              let current = positiveLimit(String(text[range])) else {
             if previous != nil && requested == nil { try files.removeItem(at: record) }
+            return
+        }
+        // Older records could only have been created for the engine section.
+        if let previous, (previous.section ?? "[/script/engine.gameusersettings]") != section {
+            if requested == nil { try files.removeItem(at: record) }
             return
         }
         let original = previous?.original ?? String(text[range])
@@ -57,7 +64,8 @@ enum UnrealFrameLimit {
         if let next, current == Double(next), previous?.target == next { return }
 
         if let next {
-            let data = try JSONEncoder().encode(Override(original: original, target: next))
+            let data = try JSONEncoder().encode(Override(original: original, target: next, section: section))
+            guard data.count <= 1024 else { return }
             try data.write(to: record, options: previous == nil ? .withoutOverwriting : .atomic)
         }
         text.replaceSubrange(range, with: next.map { "\($0).000000" } ?? original)
@@ -80,19 +88,21 @@ enum UnrealFrameLimit {
         return value
     }
 
-    private static func limitRange(in text: String) -> Range<String.Index>? {
-        var inSettings = false
-        var result: Range<String.Index>?
+    private static func limitEntry(in text: String) -> (String, Range<String.Index>)? {
+        let pattern = #/\[/script/[a-z_][a-z0-9_]*\.(?:[a-z_][a-z0-9_]*)?gameusersettings\]/#
+        var settings: String?
+        var result: (String, Range<String.Index>)?
         for line in text.split(whereSeparator: { $0.isNewline }) {
             let content = line.prefix { $0 != ";" }.drop { $0.isWhitespace || $0 == "\u{feff}" }
             if content.first == "[" {
-                inSettings = content.trimmingCharacters(in: .whitespaces).lowercased() == "[/script/engine.gameusersettings]"
-            } else if inSettings, let equal = content.firstIndex(of: "="),
+                let section = content.trimmingCharacters(in: .whitespaces).lowercased()
+                settings = section.wholeMatch(of: pattern) == nil ? nil : section
+            } else if let settings, let equal = content.firstIndex(of: "="),
                       content[..<equal].trimmingCharacters(in: .whitespaces).lowercased() == "frameratelimit" {
                 guard result == nil else { return nil }
                 let value = content[content.index(after: equal)...].drop(while: { $0.isWhitespace })
                 guard let last = value.lastIndex(where: { !$0.isWhitespace }) else { return nil }
-                result = value.startIndex..<value.index(after: last)
+                result = (settings, value.startIndex..<value.index(after: last))
             }
         }
         return result
