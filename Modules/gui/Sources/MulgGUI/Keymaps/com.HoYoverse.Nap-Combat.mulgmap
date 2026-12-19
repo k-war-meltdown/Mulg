@@ -199,7 +199,7 @@
 			<string>Esc</string>
 		</array>
 		<key>sourceURL</key>
-		<string>https://github.com/PlayCover/keymaps/blob/master/keymapping/com.HoYoverse.Nap/com.HoYoverse.Nap-Post2.0-Combat-%5B16-10%5D.playmap</string>
+		<string>https://api.github.com/repositories/541245403/contents/keymapping/com.HoYoverse.Nap/com.HoYoverse.Nap-Post2.0-Combat-%5B16-10%5D.playmap</string>
 	</dict>
 	<key>mulgLockAspectRatio</key>
 	<false/>

@@ -1,13 +1,11 @@
 # Credits
 
-Mulg began as imported open-source projects. Their code was renamed to Mulg; their licences
-and every copyright line are kept.
+Mulg is independently maintained by [@k-war-meltdown](https://github.com/k-war-meltdown).
+The following sources contributed to Mulg. Their original copyrights and licenses remain in effect.
 
-- `Host/` (the Mulg app) comes from PlayCover (https://github.com/PlayCover/PlayCover),
-  GPL-3.0. Licence: `Host/LICENSE`.
-- `Runtime/` (MulgKit, retired 2026-10-04; only its licence remains) came from PlayTools
-  (https://github.com/PlayCover/PlayTools), AGPL-3.0. Licence: `Runtime/LICENSE`. Game-side
-  modules in `Modules/` that were ported from it carry the same licence.
+- The [original macOS host](https://api.github.com/repositories/511961615) was adapted for Mulg in `Host/` under the [GPL v3](Host/LICENSE).
+- The [original runtime](https://api.github.com/repositories/512386781) was retired on 2026-10-04. Game modules ported from it retain the [AGPL v3](Runtime/LICENSE).
+- The [community keymap collection](https://api.github.com/repositories/541245403) supplied Genshin Impact HUD positions, PianothShaveck’s Star Rail layout and the Zenless Zone Zero context maps.
 
 Third-party packages in `Vendor/`, each with its own licence file:
 

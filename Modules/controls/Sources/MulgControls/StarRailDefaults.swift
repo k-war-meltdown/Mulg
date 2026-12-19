@@ -1,7 +1,7 @@
 import Foundation
 import MulgContracts
 
-/// Keyboard/mouse touchscreen defaults based on PianothShaveck's PlayCover 16:9 map, with the
+/// Keyboard/mouse touchscreen defaults based on PianothShaveck's 16:9 map, with the
 /// four ultimate buttons (7, 8, 9, 0) from the author's later "Universal" calibration of it.
 /// The 16:10 and 21:9 samples are projections, not independently measured game layouts: the
 /// HUD tracker replaces them with measurements once the game may record its own window.

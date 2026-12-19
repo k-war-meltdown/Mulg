@@ -1,9 +1,9 @@
 import CoreGraphics
 import MulgContracts
 
-/// Numeric HUD positions from PlayCover/keymaps' Genshin Impact fixed 16by9,
+/// Numeric HUD positions from the Genshin Impact fixed 16by9,
 /// fixed 16by10 and Genshin_Impact_for_21_by_9_Ultrawide community profiles.
-/// https://github.com/PlayCover/keymaps/tree/master/keymapping/com.miHoYo.GenshinImpact
+/// https://api.github.com/repositories/541245403/contents/keymapping/com.miHoYo.GenshinImpact
 /// They describe the touchscreen HUD, not a controller layout. Bindings remain the
 /// player's existing bindings; only a recognized unedited source layout gains samples.
 enum GenshinHUDLayouts {

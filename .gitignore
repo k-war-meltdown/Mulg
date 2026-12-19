@@ -21,4 +21,4 @@ Mulg-test.zip
 *.ipa
 
 # Local tool settings
-.claude/settings.local.json
+.*/settings.local.json
