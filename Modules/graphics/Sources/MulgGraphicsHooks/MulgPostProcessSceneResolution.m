@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 #include <string.h>
 
 typedef void *(*ObjectGetter)(void *);
@@ -79,7 +80,8 @@ static struct {
     uint32_t appliedLayerHandle;
     int32_t index;
     PresetRecord original, replacement;
-    MulgForcedSize primary, secondary;
+    MulgForcedSize primary, secondary, requestedSecondary;
+    BOOL mirrored;
     MulgForcedSize publishedByApplyPrimary, publishedByApplySecondary;
     unsigned int inconsistentSamples;
     BOOL accepted;
@@ -107,9 +109,18 @@ static const int32_t *publishedPreset;
 static const uintptr_t *presetSettingsStorage;
 static MulgForcedSize observedRawPrimary, observedRawSecondary;
 static NSNumber *observedPresetScale, *observedFSRScale;
+// The 1278 player resolves the component class through its own type table.
+// The publisher also moved the four dimensions into non-contiguous slots.
+static const uintptr_t *layerClassSlot;
+static const float *ordinaryScaleSlot;
+static BOOL player1278;
 static BOOL inspected, supported, startedRendering;
 static MulgNativeSceneState terminalState;
+static MulgForcedSize rejectedTarget;
 static unsigned int overrides;
+static BOOL cameraUnavailable;
+static uint64_t nextRecovery;
+static uint64_t nextProbe;
 static NSString *reason = @"Not requested";
 static NSString *directApplyBlocker;
 static BOOL directApplyAttempted;
@@ -153,10 +164,13 @@ static BOOL resolve_renderer(void) {
         header->filetype != MH_EXECUTE ||
         header->sizeofcmds > 1024 * 1024) return NO;
     // The stripped player's exact ABI is selected by executable UUID and entry instructions.
-    // These offsets identify methods, never managed object fields or GPU resources.
+    // Confirm each method entry before using the matching static data layout.
     static const uint8_t profileUUID[] = {
         0x27, 0x9e, 0xe8, 0x7d, 0x35, 0xa8, 0x3f, 0x1d, 0xb3, 0xd3, 0x71, 0x1a, 0x0f, 0x79, 0x78, 0x4b
     }; // Genshin 7.2.0 (1258)
+    static const uint8_t uuid1278[] = {
+        0x47, 0xd8, 0x36, 0x82, 0x04, 0x35, 0x33, 0xa5, 0xb5, 0x4f, 0x21, 0x07, 0xc0, 0x05, 0x17, 0xb7
+    };
     BOOL matchesUUID = NO;
     const struct section_64 *text = NULL;
     const struct segment_command_64 *data = NULL;
@@ -169,7 +183,8 @@ static BOOL resolve_renderer(void) {
         if (load->cmdsize < sizeof(*load) || load->cmdsize > (size_t)(end - command)) return NO;
         if (load->cmd == LC_UUID && load->cmdsize == sizeof(struct uuid_command)) {
             const struct uuid_command *uuid = (const struct uuid_command *)command;
-            matchesUUID = memcmp(uuid->uuid, profileUUID, sizeof profileUUID) == 0;
+            player1278 = memcmp(uuid->uuid, uuid1278, sizeof uuid1278) == 0;
+            matchesUUID = player1278 || memcmp(uuid->uuid, profileUUID, sizeof profileUUID) == 0;
         } else if (load->cmd == LC_SEGMENT_64 && load->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
             if (strncmp(segment->segname, "__TEXT", sizeof segment->segname) == 0 && segment->fileoff == 0) {
@@ -195,6 +210,68 @@ static BOOL resolve_renderer(void) {
     if (entry[0] != (first) || entry[1] != (second)) return NO; \
     renderer.field = (__typeof__(renderer.field))(uintptr_t)entry; \
 } while (0)
+    if (player1278) {
+        // Genshin 7.3.0. Validate the entire data range before publishing any pointers.
+        const uint64_t first = textBase + 0x16316e10, endSlot = textBase + 0x1633e2b8;
+        if (!data || !(data->initprot & VM_PROT_READ) || first < data->vmaddr ||
+            endSlot - data->vmaddr > data->vmsize ||
+            data->vmsize - (endSlot - data->vmaddr) < sizeof(uintptr_t)) return NO;
+        BIND(gameplayCamera,         0x0281a7d0, 0xd100c3ff, 0xa9014ff4);
+        BIND(findComponent,          0x0f122734, 0x14474f3f, 0xa9be4ff4);
+        BIND(isAlive,                0x0f11aec4, 0xb4000080, 0xf9400800);
+        BIND(isActive,               0x0f0fc5d0, 0x1447d86c, 0x14009967);
+        BIND(camera,                 0x002df768, 0xf9413000, 0xd65f03c0);
+        BIND(cameraTarget,           0x0f114c40, 0x14477be5, 0x14477bef);
+        BIND(cameraAspect,           0x0f114b44, 0x14477b9d, 0x14477ba6);
+        BIND(targetWidth,            0x0f102214, 0x144835c0, 0x144835d7);
+        BIND(targetHeight,           0x0f102218, 0x144835d7, 0x144835fd);
+        BIND(screenWidth,            0x0f129058, 0x1448e745, 0x1448e74b);
+        BIND(screenHeight,           0x0f12905c, 0x1448e74b, 0x1448e751);
+        BIND(outputManager,          0x0f71fac8, 0xd0034728, 0xf946ad00);
+        BIND(requestOutput,          0x10312a44, 0xa9be4ff4, 0xa9017bfd);
+        BIND(outputSize,             0x0f470a14, 0xb003b0a8, 0x91308108);
+        BIND(fsrEnabled,             0x002deaf8, 0x39458000, 0xd65f03c0);
+        BIND(fsrScale,               0x002decc0, 0xbd416800, 0xd65f03c0);
+        BIND(graphicsFlag,           0x01de8154, 0xa9be4ff4, 0xa9017bfd);
+        BIND(alternatePresetScale,   0x0798f79c, 0x6dbd23e9, 0xa9014ff4);
+        BIND(encodePresetDimension,  0x004d991c, 0xd10083ff, 0xa9017bfd);
+        BIND(decodePresetDimension,  0x004ac9b8, 0xd10083ff, 0xa9017bfd);
+        BIND(fitPresetDimensions,    0x079905cc, 0xa9bc5ff8, 0xa90157f6);
+        BIND(selectedPreset,         0x051b8d44, 0xa9bd57f6, 0xa9014ff4);
+        BIND(usesAreaPublisher,      0x07994f84, 0xa9be4ff4, 0xa9017bfd);
+        BIND(publishOrdinaryPreset,  0x0799772c, 0xd10243ff, 0x6d0323e9);
+        BIND(applyPublishedPreset,   0x0798fbe8, 0xd10103ff, 0xa90157f6);
+        BIND(cameraAspectOverride,   0x002deadc, 0x39454000, 0xd65f03c0);
+        BIND(hasGameHotfix,          0x01d4f924, 0x900a28a8, 0x91092908);
+        BIND(runtimePlatform,        0x0f106a50, 0x1433eca1, 0xa9bf7bfd);
+        BIND(usesAlternatePreset,    0x0740ec10, 0xa9bf7bfd, 0x910003fd);
+        BIND(alternatePreset,        0x0740e164, 0x90077849, 0x91386129);
+        BIND(setAlternatePreset,     0x0740e100, 0x90077848, 0x91386108);
+        BIND(presetSetting,          0x051b2340, 0xd10103ff, 0xa90157f6);
+        BIND(arrayValue,             0x0f29264c, 0xa9bd57f6, 0xa9014ff4);
+        BIND(setArrayValue,          0x0f2928dc, 0xd10203ff, 0xa9026ffc);
+        BIND(unbox,                  0x0f2eda60, 0x91004000, 0xd65f03c0);
+        BIND(arrayElementClass,      0x0f2cf31c, 0xa9be4ff4, 0xa9017bfd);
+        BIND(innerWidth,             0x002de66c, 0xb9409400, 0xd65f03c0);
+        BIND(innerHeight,            0x002de67c, 0xb9409800, 0xd65f03c0);
+        BIND(secondWidth,            0x002de68c, 0xb9409c00, 0xd65f03c0);
+        BIND(setSecondWidth,         0x002de694, 0xb9009c01, 0xd65f03c0);
+        BIND(secondHeight,           0x002de69c, 0xb940a000, 0xd65f03c0);
+        BIND(setSecondHeight,        0x002de6a4, 0xb900a001, 0xd65f03c0);
+        BIND(finalWidth,             0x002de8c0, 0xa9be4ff4, 0xa9017bfd);
+        BIND(finalHeight,            0x002de904, 0xa9be4ff4, 0xa9017bfd);
+        BIND(retainLayer,            0x0f28d27c, 0x14000e7d, 0x14000e82);
+        BIND(handleTarget,           0x0f28d284, 0x14000e85, 0xf9000022);
+        BIND(freeHandle,             0x0f28d290, 0x14000e84, 0x14013f15);
+        renderer.outputState = (uintptr_t)header + 0x16a85c20;
+        presetSettingsStorage = (const uintptr_t *)((uintptr_t)header + 0x16316e10);
+        layerClassSlot = (const uintptr_t *)((uintptr_t)header + 0x1633e2b8);
+        // Publisher base 0x16316e18, first dimension at +0xc7a8.
+        publishedPreset = (const int32_t *)((uintptr_t)header + 0x163235c0);
+        ordinaryScaleSlot = (const float *)((uintptr_t)header + 0x163235e0);
+        supported = YES;
+        return YES;
+    }
     // Both the game's graphics configuration and its scene-size query use this camera getter.
     BIND(gameplayCamera,        0x019351b4, 0xd100c3ff, 0xa9014ff4);
     BIND(classFromDefinition,    0x0ee5f67c, 0xa9ba6ffc, 0xa90167fa);
@@ -285,11 +362,11 @@ static BOOL read_selected_preset(PresetRecord *record) {
     }
     // The ordinary selector can throw if the key-2 dictionary is absent.
     // Use the game's selector only after its ordinary lookup is initialized.
-    const uintptr_t *dictionary = (const uintptr_t *)(storage + 0x280c8);
-    const uintptr_t *configuration = (const uintptr_t *)(storage + 0x28090);
+    const uintptr_t *dictionary = (const uintptr_t *)(storage + (player1278 ? 0x18f28 : 0x280c8));
+    const uintptr_t *configuration = (const uintptr_t *)(storage + (player1278 ? 0x18f48 : 0x28090));
     uintptr_t config = __atomic_load_n(configuration, __ATOMIC_RELAXED);
     if (!config || !__atomic_load_n(dictionary, __ATOMIC_RELAXED)) return NO;
-    const uintptr_t *resolutionArray = (const uintptr_t *)(config + 0x40);
+    const uintptr_t *resolutionArray = (const uintptr_t *)(config + (player1278 ? 0x20 : 0x40));
     uintptr_t array = __atomic_load_n(resolutionArray, __ATOMIC_RELAXED);
     if (!array || !renderer.selectedPreset(record)) return NO;
     if (renderer.usesAlternatePreset()) return NO;
@@ -361,10 +438,10 @@ static BOOL replace_preset(void *array, int32_t index, PresetRecord expected, Pr
     // GetValueImpl multiplies the index by the runtime array class's element stride.
     // Its non-value-type branch returns an existing reference rather than a fresh box.
     const uint8_t *arrayClass = *(const uint8_t *const *)array;
-    if (!arrayClass || *(const uint16_t *)(arrayClass + 0xc4) != sizeof(PresetRecord) ||
+    if (!arrayClass || *(const uint16_t *)(arrayClass + (player1278 ? 0xbe : 0xc4)) != sizeof(PresetRecord) ||
         index > INT32_MAX / (int32_t)sizeof(PresetRecord)) return NO;
     const uint8_t *elementClass = renderer.arrayElementClass((void *)arrayClass);
-    if (!elementClass || !(elementClass[0xd3] & 1)) return NO;
+    if (!elementClass || !(player1278 ? (elementClass[0xd2] & 0x10) : (elementClass[0xd3] & 1))) return NO;
     void *boxed = renderer.arrayValue(array, index);
     if (!boxed || *(const void *const *)boxed != elementClass) return NO;
     void *payload = renderer.unbox(boxed);
@@ -381,6 +458,12 @@ static BOOL original_primary_pair(PresetRecord current, PresetRecord *restored) 
     *restored = current;
     restored->primaryWidth = ownedPreset.original.primaryWidth;
     restored->primaryHeight = ownedPreset.original.primaryHeight;
+    // Keep an independent change the game made to the secondary pair.
+    if (player1278 && current.secondaryWidth == ownedPreset.replacement.secondaryWidth &&
+        current.secondaryHeight == ownedPreset.replacement.secondaryHeight) {
+        restored->secondaryWidth = ownedPreset.original.secondaryWidth;
+        restored->secondaryHeight = ownedPreset.original.secondaryHeight;
+    }
     return YES;
 }
 
@@ -394,7 +477,8 @@ static BOOL restore_preset(void) {
             renderer.setAlternatePreset(restored);
             current = renderer.alternatePreset();
             if (current.primaryWidth != restored.primaryWidth ||
-                current.primaryHeight != restored.primaryHeight) return NO;
+                current.primaryHeight != restored.primaryHeight || current.secondaryWidth != restored.secondaryWidth ||
+                current.secondaryHeight != restored.secondaryHeight) return NO;
         }
         restore_published_preset();
         memset(&ownedPreset, 0, sizeof ownedPreset);
@@ -428,6 +512,12 @@ static NSString *published_preset_apply_blocker(void *layer) {
     // The verified platform-8 path has no platform-specific apply callback.
     if (renderer.runtimePlatform() != 8) return @"Unprofiled camera apply platform";
     if (renderer.cameraAspectOverride(layer)) return @"Gameplay layer has an active aspect override";
+    if (player1278) {
+        if (usesAreaPublisher || renderer.hasGameHotfix(0x4a589) || renderer.hasGameHotfix(0x4a5a4) ||
+            renderer.hasGameHotfix(0xad20c) || renderer.hasGameHotfix(0x4a5b9))
+            return @"Game changed the profiled camera or publisher";
+        return nil;
+    }
     if (renderer.hasGameHotfix(0x495eb) || renderer.hasGameHotfix(0x495ea))
         return @"The game hotfixed its camera apply routine";
     if (renderer.hasGameHotfix(0x95033)) return @"The game hotfixed its post-apply callback";
@@ -437,6 +527,13 @@ static NSString *published_preset_apply_blocker(void *layer) {
 }
 
 static void read_published_pairs(MulgForcedSize *primary, MulgForcedSize *secondary) {
+    if (player1278) {
+        *primary = (MulgForcedSize){ __atomic_load_n(publishedPreset + 7, __ATOMIC_RELAXED),
+                                     __atomic_load_n(publishedPreset, __ATOMIC_RELAXED) };
+        *secondary = (MulgForcedSize){ __atomic_load_n(publishedPreset + 2, __ATOMIC_RELAXED),
+                                       __atomic_load_n(publishedPreset + 14, __ATOMIC_RELAXED) };
+        return;
+    }
     *primary = (MulgForcedSize){
         __atomic_load_n(publishedPreset + 0x40 / 4, __ATOMIC_RELAXED),
         __atomic_load_n(publishedPreset + 0x44 / 4, __ATOMIC_RELAXED)
@@ -465,7 +562,7 @@ static BOOL publish_and_apply_preset(void *layer, MulgForcedSize primary, MulgFo
         return NO;
     }
     // Return address immediately after the profiled camera texture allocation.
-    uintptr_t allocator = (uintptr_t)_dyld_get_image_header(0) + 0x002d50a0;
+    uintptr_t allocator = (uintptr_t)_dyld_get_image_header(0) + (player1278 ? 0x002e07fc : 0x002d50a0);
     uintptr_t previousScope = mulg_graphics_set_scene_apply_allocator(allocator);
     renderer.applyPublishedPreset(renderer.camera(layer));
     mulg_graphics_set_scene_apply_allocator(previousScope);
@@ -481,6 +578,7 @@ static BOOL publish_and_apply_preset(void *layer, MulgForcedSize primary, MulgFo
     // The profiled SetInnerResolution stores its first pair in both slots.
     // Its allocator reads the first pair only. Restore the game's secondary
     // pair before returning to the render loop, using its existing accessors.
+    if (ownedPreset.mirrored) return same_size(actualSecondary, primary);
     if (!same_size(actualSecondary, secondary) && same_size(actualSecondary, primary)) {
         renderer.setSecondWidth(layer, secondary.width);
         renderer.setSecondHeight(layer, secondary.height);
@@ -565,6 +663,7 @@ static void restore(BOOL rollback) {
 }
 
 static MulgNativeSceneState find_main_layer(void **result, MulgForcedSize *requested) {
+    cameraUnavailable = NO;
     observedTarget = (MulgForcedSize){ 0, 0 };
     cameraUsesLayerSceneTarget = NO;
     observedCameraAspect = 0;
@@ -610,20 +709,29 @@ static MulgNativeSceneState find_main_layer(void **result, MulgForcedSize *reque
         return MulgNativeSceneWaiting;
     }
 
+    if (player1278 && (renderer.hasGameHotfix(0x29ebe) || renderer.hasGameHotfix(0x250ee) || renderer.hasGameHotfix(0x45c77) ||
+                       renderer.hasGameHotfix(0x45c46) || renderer.hasGameHotfix(0x4a5ac))) {
+        reason = @"The game changed its camera or preset selector";
+        return MulgNativeSceneUnsupported;
+    }
     void *camera = renderer.gameplayCamera();
     if (!renderer.isAlive(camera) || !renderer.isActive(camera)) {
+        cameraUnavailable = YES;
         reason = @"Waiting for the game's active gameplay camera";
         return MulgNativeSceneWaiting;
     }
-    void *type = renderer.classFromDefinition(renderer.postProcessType);
+    void *type = player1278 ? (void *)__atomic_load_n(layerClassSlot, __ATOMIC_RELAXED)
+                            : renderer.classFromDefinition(renderer.postProcessType);
     void *layer = type ? renderer.findComponent(camera, type) : NULL;
     if (!renderer.isAlive(layer) || !renderer.isActive(layer) || renderer.camera(layer) != camera) {
+        cameraUnavailable = YES;
         reason = @"Waiting for the main camera's PostProcessLayer";
         return MulgNativeSceneWaiting;
     }
     if (publishedPreset) read_published_pairs(&observedPrimaryPreset, &observedSecondaryPreset);
     // Both preset calculators select the scale through this graphics flag.
-    float presetScale = renderer.graphicsFlag(3214) ? renderer.alternatePresetScale() : renderer.presetScale();
+    float presetScale = renderer.graphicsFlag(3214) ? renderer.alternatePresetScale() :
+        (player1278 ? *ordinaryScaleSlot : renderer.presetScale());
     if (isfinite(presetScale) && presetScale > 0) {
         observedPresetScale = @(presetScale);
         candidatePreset = (MulgForcedSize){
@@ -635,10 +743,21 @@ static MulgNativeSceneState find_main_layer(void **result, MulgForcedSize *reque
         PresetRecord record = {0};
         if (valid_size(observedPrimaryPreset) && read_selected_preset(&record)) {
             usesAreaPublisher = renderer.usesAreaPublisher();
-            observedRawPrimary = (MulgForcedSize){ renderer.decodePresetDimension(record.primaryWidth),
-                renderer.decodePresetDimension(record.primaryHeight) };
-            observedRawSecondary = (MulgForcedSize){ renderer.decodePresetDimension(record.secondaryWidth),
-                renderer.decodePresetDimension(record.secondaryHeight) };
+            if (player1278 && (usesAreaPublisher || renderer.runtimePlatform() != 8)) {
+                reason = @"Unsupported platform-specific scene publisher";
+                return MulgNativeSceneUnsupported;
+            }
+            // Steady state needs only identity and camera readback. Avoid
+            // re-encoding and fitting the same preset on every maintenance tick.
+            if (player1278 && ownedPreset.accepted &&
+                memcmp(&record, &ownedPreset.replacement, sizeof record) == 0) {
+                selectedRecord = record;
+            } else {
+                observedRawPrimary = (MulgForcedSize){ renderer.decodePresetDimension(record.primaryWidth),
+                    renderer.decodePresetDimension(record.primaryHeight) };
+                observedRawSecondary = (MulgForcedSize){ renderer.decodePresetDimension(record.secondaryWidth),
+                    renderer.decodePresetDimension(record.secondaryHeight) };
+            }
         }
         if (valid_size(observedRawPrimary) && valid_size(observedRawSecondary) &&
             candidatePreset.width > 0 && candidatePreset.height > 0) {
@@ -847,16 +966,42 @@ static MulgNativeSceneState update_upstream_preset(void *layer, MulgForcedSize r
         if (framingMatches && cameraUsesLayerSceneTarget &&
             same_size(observedPrimaryPreset, requested) && same_size(inner_size(layer), requested) &&
             same_size(observedTarget, requested) &&
-            same_size(observedSecondaryPreset, ownedPreset.secondary) &&
-            same_size(second_size(layer), ownedPreset.secondary)) {
+            same_size(observedSecondaryPreset, ownedPreset.requestedSecondary) &&
+            same_size(second_size(layer), ownedPreset.mirrored ? requested : ownedPreset.requestedSecondary)) {
             ownedPreset.inconsistentSamples = 0;
             ownedPreset.accepted = YES;
             reason = @"The game applied the upstream preset to the main camera target";
             return MulgNativeSceneApplied;
         }
+        // The game can also republish the old dimensions without changing
+        // the selected record. Reuse the validated owner and its rollback
+        // snapshot only when the same camera has fully returned to baseline.
+        if (ownedPreset.accepted && framingMatches && cameraUsesLayerSceneTarget &&
+            ownedPreset.appliedLayerHandle && renderer.handleTarget(ownedPreset.appliedLayerHandle) == layer &&
+            same_size(observedPrimaryPreset, ownedPreset.primary) &&
+            same_size(observedSecondaryPreset, ownedPreset.secondary) &&
+            same_size(observedTarget, ownedPreset.primary) && same_size(inner_size(layer), ownedPreset.primary) &&
+            observedTarget.width < requested.width && observedTarget.height < requested.height &&
+            !published_preset_apply_blocker(layer)) {
+            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (now < nextRecovery) return MulgNativeSceneWaiting;
+            nextRecovery = now + 500000000;
+            overrides++;
+            if (!publish_and_apply_preset(layer, requested, ownedPreset.requestedSecondary, YES)) {
+                if (!restore_preset()) return MulgNativeSceneFailed;
+                rejectedTarget = requested;
+                terminalState = MulgNativeSceneFailed;
+                reason = @"The camera rejected the restored resolution";
+                return terminalState;
+            }
+            ownedPreset.accepted = NO;
+            ownedPreset.inconsistentSamples = 0;
+            reason = @"Waiting for camera readback after the game reset its dimensions";
+            return MulgNativeScenePresetStaged;
+        }
         BOOL publicationChanged = !same_size(observedPrimaryPreset, ownedPreset.primary) ||
             !same_size(observedSecondaryPreset, ownedPreset.secondary);
-        if (publicationChanged || ownedPreset.accepted) {
+        if (publicationChanged || ownedPreset.accepted || directApplyAttempted) {
             // Publishing and reallocating can straddle a sample. Only roll back
             // when subsequent main-thread observations still disagree.
             if (++ownedPreset.inconsistentSamples >= 3) {
@@ -884,14 +1029,47 @@ static MulgNativeSceneState update_upstream_preset(void *layer, MulgForcedSize r
         reason = @"Waiting for the gameplay camera to match the output aspect";
         return MulgNativeSceneWaiting;
     }
+    BOOL mirrored = player1278 && valid_size(observedPrimaryPreset) &&
+        same_size(second_size(layer), observedPrimaryPreset);
     if (!(candidateOrdinaryFitVerified || candidateAreaFitVerified) ||
         (!selectedPresetArray && !selectedAlternatePreset) ||
         !cameraUsesLayerSceneTarget ||
         !same_size(observedPrimaryPreset, observedTarget) ||
-        !same_size(observedSecondaryPreset, second_size(layer)) ||
+        (!mirrored && !same_size(observedSecondaryPreset, second_size(layer))) ||
         !same_aspect(observedTarget, requested)) {
         reason = @"Waiting for a matching game resolution preset";
         return MulgNativeSceneWaiting;
+    }
+    MulgForcedSize requestedSecondary = observedSecondaryPreset;
+    if (player1278) {
+        directApplyBlocker = published_preset_apply_blocker(layer);
+        if (directApplyBlocker) {
+            reason = directApplyBlocker;
+            return MulgNativeSceneWaiting;
+        }
+        // Keep the relative size of a lower-resolution companion pass. Only
+        // change it when both axes round-trip through the game's own fitter.
+        if (valid_size(observedPrimaryPreset) && valid_size(observedSecondaryPreset) &&
+            observedSecondaryPreset.width <= observedPrimaryPreset.width &&
+            observedSecondaryPreset.height <= observedPrimaryPreset.height &&
+            same_aspect(observedSecondaryPreset, observedPrimaryPreset)) {
+            MulgForcedSize scaled = {
+                (requested.width * observedSecondaryPreset.width / observedPrimaryPreset.width) & ~1,
+                (requested.height * observedSecondaryPreset.height / observedPrimaryPreset.height) & ~1
+            };
+            float scale = observedPresetScale.floatValue;
+            if (valid_size(scaled) && scale > 0) {
+                MulgForcedSize raw = { unscaled_preset_dimension(scaled.width, scale),
+                                       unscaled_preset_dimension(scaled.height, scale) };
+                PresetRecord encoded;
+                if (valid_size(raw) && same_size(fit_ordinary_preset_pair(raw, scale), scaled) &&
+                    prepare_preset(selectedRecord, raw, &encoded)) {
+                    replacementRecord.secondaryWidth = encoded.primaryWidth;
+                    replacementRecord.secondaryHeight = encoded.primaryHeight;
+                    requestedSecondary = scaled;
+                }
+            }
+        }
     }
     if (selectedAlternatePreset) {
         PresetRecord current = renderer.alternatePreset();
@@ -925,6 +1103,8 @@ static MulgNativeSceneState update_upstream_preset(void *layer, MulgForcedSize r
     ownedPreset.replacement = replacementRecord;
     ownedPreset.primary = observedPrimaryPreset;
     ownedPreset.secondary = observedSecondaryPreset;
+    ownedPreset.requestedSecondary = requestedSecondary;
+    ownedPreset.mirrored = mirrored;
     ownedPreset.areaPublisher = usesAreaPublisher;
     ownedPreset.policyScale = observedPresetScale.floatValue;
     ownedPreset.cameraAspect = observedCameraAspect;
@@ -939,10 +1119,14 @@ static MulgNativeSceneState update_upstream_preset(void *layer, MulgForcedSize r
         ownedPreset.appliedLayerHandle = renderer.retainLayer(layer, false);
         directApplyAttempted = ownedPreset.appliedLayerHandle != 0;
         if (!directApplyAttempted) directApplyBlocker = @"Could not retain the gameplay layer";
-        if (directApplyAttempted && !publish_and_apply_preset(layer, requested, ownedPreset.secondary, YES)) {
+        if (directApplyAttempted && !publish_and_apply_preset(layer, requested, ownedPreset.requestedSecondary, YES)) {
             if (restore_preset()) {
+                // A failed allocation is distinct from a later game preset
+                // refresh. Never retry a rejected target on the timer.
                 reason = @"The game's resolution apply rejected the staged preset";
-                return MulgNativeSceneOverridden;
+                rejectedTarget = requested;
+                terminalState = MulgNativeSceneFailed;
+                return terminalState;
             }
             reason = @"The game has not restored the original resolution preset";
             return MulgNativeSceneFailed;
@@ -951,6 +1135,21 @@ static MulgNativeSceneState update_upstream_preset(void *layer, MulgForcedSize r
     reason = ownedPreset.appliedLayerHandle ? @"Waiting to verify the game's resolution apply" :
         @"Waiting for the game to reapply its graphics preset";
     return MulgNativeScenePresetStaged;
+}
+
+// Main thread only. The fast path reads the published dimensions, never
+// managed objects. Leave ordinary camera discovery on its maintenance timer.
+BOOL mulg_post_process_scene_drifted(void) {
+    if (!publishedPreset || !ownedPreset.appliedLayerHandle || terminalState != MulgNativeSceneUnsupported)
+        return NO;
+    MulgForcedSize primary, secondary;
+    read_published_pairs(&primary, &secondary);
+    if (!valid_size(primary) || primary.width >= ownedPreset.output.width || primary.height >= ownedPreset.output.height) return NO;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < nextProbe || now < nextRecovery) return NO;
+    // A loading screen can publish a low preset before its camera exists.
+    nextProbe = now + 250000000;
+    return YES;
 }
 
 MulgNativeSceneState mulg_post_process_scene_update(BOOL enabled) {
@@ -981,10 +1180,13 @@ MulgNativeSceneState mulg_post_process_scene_update(BOOL enabled) {
         directApplyAttempted = NO;
         directApplyFailure = nil;
         overrides = 0;
+        nextProbe = nextRecovery = 0;
         terminalState = MulgNativeSceneUnsupported;
         reason = @"Not requested";
         return MulgNativeSceneRestored;
     }
+    if (terminalState == MulgNativeSceneFailed && !same_size(rejectedTarget, mulg_graphics_forced_target()))
+        terminalState = MulgNativeSceneUnsupported;
     if (terminalState != MulgNativeSceneUnsupported) return terminalState;
 
     if ((ownedPreset.arrayHandle || ownedPreset.alternate) &&
@@ -997,6 +1199,10 @@ MulgNativeSceneState mulg_post_process_scene_update(BOOL enabled) {
     MulgForcedSize requested;
     MulgNativeSceneState state = find_main_layer(&layer, &requested);
     if (state != MulgNativeSceneReady) {
+        // A scene transition can temporarily detach the gameplay camera.
+        // Keep the rooted preset until the new camera can be validated.
+        if (state == MulgNativeSceneWaiting && cameraUnavailable && ownedPreset.accepted &&
+            same_size(ownedPreset.output, requested)) return state;
         if (!restore_preset()) return MulgNativeSceneFailed;
         if (owned.handle) {
             restore(NO);
@@ -1007,7 +1213,28 @@ MulgNativeSceneState mulg_post_process_scene_update(BOOL enabled) {
     // Every output size uses the upstream graphics preset. Do not recreate a
     // camera target independently of the game's lighting/post-process policy.
     restore(NO);
+    // A coherent smaller camera AND published pair means the game has
+    // finished switching presets. Reacquire the new baseline in this same
+    // check. A partially rebuilt frame still uses the normal guarded path.
+    BOOL reset = (ownedPreset.alternate || ownedPreset.arrayHandle) &&
+        cameraUsesLayerSceneTarget && same_size(observedTarget, observedPrimaryPreset) &&
+        same_size(observedTarget, inner_size(layer)) && same_aspect(observedTarget, requested) &&
+        observedTarget.width < requested.width && observedTarget.height < requested.height &&
+        (candidateOrdinaryFitVerified || candidateAreaFitVerified);
+    if (reset && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < nextRecovery) {
+        reason = @"Waiting for the game's repeated preset changes to settle";
+        return MulgNativeSceneWaiting;
+    }
     state = update_upstream_preset(layer, requested);
+    if (state == MulgNativeSceneOverridden && reset && !mulg_post_process_scene_owns_values()) {
+        // Re-read after release: changing ownership can invalidate the array,
+        // index, selected preset or camera. Never reuse the outgoing handles.
+        overrides++;
+        nextRecovery = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000;
+        layer = NULL;
+        state = find_main_layer(&layer, &requested);
+        if (state == MulgNativeSceneReady) state = update_upstream_preset(layer, requested);
+    }
     if (state == MulgNativeSceneOverridden) terminalState = state;
     return state;
 }

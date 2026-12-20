@@ -46,6 +46,12 @@ final class NativeSceneResolution {
     private var restorationAttempts = 0
     private var status = "off"
     private var enabled = false
+    private var retryAt: TimeInterval?
+    private var retryDelay: TimeInterval = 1
+    private var lastOverride: TimeInterval?
+    private var retryCount = 0
+    private var targetWidth = 0
+    private var targetHeight = 0
 
     init(adapters: [any NativeSceneResolutionAdapter] = [
         UnityNativeSceneResolutionAdapter(), PostProcessNativeSceneResolutionAdapter(),
@@ -62,12 +68,37 @@ final class NativeSceneResolution {
     var unsupported: Bool { status == "unsupported" }
     var hasRequest: Bool { enabled || managesScene }
     var needsRestoreRetry: Bool { active?.ownsEngineValues == true && restorationAttempts < 3 }
-    var waitingForEngine: Bool { status == "waitingForEngine" || status == "presetStaged" }
+    var waitingForEngine: Bool { retryAt != nil || status == "waitingForEngine" || status == "presetStaged" }
 
-    func reconcile(requested: Bool, outputForced: Bool, metalFXActive: Bool, releaseEffects: () -> Bool = { true }, releaseLegacy: () -> Void) {
+    // This is a readback-triggered refresh of the current owner only. A
+    // handoff, retry or failed restore must still go through reconciliation.
+    func refreshPublishedScene(width: Int, height: Int) {
+        guard enabled, restorationAttempts == 0, retryAt == nil,
+              width == targetWidth, height == targetHeight,
+              let active, active is PostProcessNativeSceneResolutionAdapter,
+              active.ownsEngineValues else { return }
+        record(active.apply(true), now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func reconcile(requested: Bool, outputForced: Bool, metalFXActive: Bool,
+                   width: Int = 0, height: Int = 0, now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                   releaseEffects: () -> Bool = { true }, releaseLegacy: () -> Void) {
         enabled = requested
         let eligible = requested && outputForced && !metalFXActive
-        if !eligible || restorationAttempts > 0 {
+        // Unity may reselect its mobile preset after login, a scene load or
+        // a quality change. Restart discovery with the new game-owned values.
+        // Never repeat expensive allocation on duplicate layout notifications.
+        let changed = width != targetWidth || height != targetHeight
+        targetWidth = width
+        targetHeight = height
+        if changed || !eligible {
+            retryDelay = 1
+            lastOverride = nil
+            retryCount = 0
+        }
+        let recovering = retryAt != nil
+        if eligible, !changed, let retryAt, now < retryAt { return }
+        if !eligible || recovering || restorationAttempts > 0 {
             if let active {
                 if restorationAttempts < 3 {
                     restorationAttempts += 1
@@ -80,6 +111,7 @@ final class NativeSceneResolution {
                 self.active = nil
             }
             restorationAttempts = 0
+            retryAt = nil
             if !eligible {
                 status = !requested ? "off" : metalFXActive ? "metalFXActive" : "requiresForcedOutput"
                 return
@@ -108,11 +140,24 @@ final class NativeSceneResolution {
             }
             guard active != nil else { status = discovery; return }
         }
-        switch active?.apply(true) {
+        if let active { record(active.apply(true), now: now) }
+    }
+
+    private func record(_ state: MulgNativeSceneState, now: TimeInterval) {
+        switch state {
         case .applied: status = "engineAccepted"
         case .waiting: status = "waitingForEngine"
         case .presetStaged: status = "presetStaged"
-        case .overridden: status = "gameOverrides"
+        case .overridden:
+            if let lastOverride, now - lastOverride < 30 {
+                retryDelay = min(8, retryDelay * 2)
+            } else {
+                retryDelay = 1
+            }
+            lastOverride = now
+            retryAt = now + retryDelay
+            retryCount += 1
+            status = "retryingGameOverride"
         case .unsupported:
             status = "unsupported"
             if active?.ownsEngineValues == false { active = nil }
@@ -122,10 +167,19 @@ final class NativeSceneResolution {
 
     var report: [String: Any] {
         var values: [String: Any] = ["enabled": enabled, "status": status, "nativeSceneVerified": false]
+        values["overrideRetries"] = retryCount
         if let observed {
             let diagnostics = observed.diagnostics
             if enabled || managesScene {
                 values["engine"] = diagnostics
+                // Screen size alone can describe an upscaled presentation.
+                // Expose an independent readback only for a known scene target.
+                if let w = diagnostics["cameraTargetWidth"] as? Int,
+                   let h = diagnostics["cameraTargetHeight"] as? Int,
+                   diagnostics["cameraUsesLayerSceneTarget"] as? Bool == true {
+                    values["cameraMatchesRequestedSize"] = status == "engineAccepted" &&
+                        w > 0 && h > 0 && w == targetWidth && h == targetHeight
+                }
             } else if let rollback = diagnostics["directPresetRollbackResult"] as? String {
                 values["lastPresetRollback"] = rollback
             }

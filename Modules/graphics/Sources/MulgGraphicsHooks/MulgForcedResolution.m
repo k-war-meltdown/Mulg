@@ -181,6 +181,7 @@ static _Atomic(bool) display_hooked;
 /// Under unity_lock. The main display's connection, the game's last request and what Mulg passed
 /// instead (zero while the game's own size applies).
 static __weak id unity_display;
+static bool display_confirmed;
 static bool display_requested;
 static CGSize display_request, display_applied;
 /// A typed zero-size snapshot means Unity's natural surface, not an unknown request.
@@ -201,19 +202,45 @@ static CGSize display_size(CGSize requested) {
     return CGSizeMake(size.width, size.height);
 }
 
+static id main_connection(void);
+
 static void mulg_request_rendering(id self, SEL _cmd, CGSize size) {
+    // Unity can reset its surface to the native size after startup or a
+    // quality change. Only treat zero as a request on a confirmed main display.
+    // DisplayManager may still be constructing its main display. Avoid
+    // recursively resolving the singleton if that triggers another request.
+    static _Thread_local bool resolvingDisplay;
+    id main = nil;
+    if (NSThread.isMainThread && !resolvingDisplay) {
+        resolvingDisplay = true;
+        @try { main = main_connection(); }
+        @finally { resolvingDisplay = false; }
+    }
+    BOOL natural = CGSizeEqualToSize(size, CGSizeZero);
     CGSize forced = display_size(size);
-    BOOL raised = !CGSizeEqualToSize(forced, size);
     os_unfair_lock_lock(&unity_lock);
+    if (!main && display_confirmed) main = unity_display;
+    if (main && main != self) {
+        os_unfair_lock_unlock(&unity_lock);
+        previous_request_rendering(self, _cmd, size);
+        return;
+    }
+    BOOL adopt = natural && main == self;
+    if (adopt && atomic_load(&forced_enabled)) {
+        MulgForcedSize target = mulg_graphics_forced_target();
+        if (target.width >= 32 && target.height >= 32 && target.width <= 16384 && target.height <= 16384)
+            forced = CGSizeMake(target.width, target.height);
+    }
+    BOOL raised = !CGSizeEqualToSize(forced, size);
+    display_confirmed = main == self;
     unity_display = self;
     display_requested = true;
     display_request = size;
     display_applied = raised ? forced : (CGSize){ 0, 0 };
-    display_default_adopted = false;
+    display_default_adopted = adopt;
     display_snapshot_source = @"game request";
     os_unfair_lock_unlock(&unity_lock);
-    if (raised) {
-        atomic_fetch_add(&display_overrides, 1);
+    if (raised && atomic_fetch_add(&display_overrides, 1) == 0) {
         os_log(os_log_create("io.mulg", "graphics"), "Unity player asked for %.0fx%.0f, rendering %.0fx%.0f (forced resolution)",
                size.width, size.height, forced.width, forced.height);
     }
@@ -268,28 +295,39 @@ static BOOL read_display_request(id display, Class connection, CGSize *size, NSS
         ((size->width >= 1 && size->height >= 1) || CGSizeEqualToSize(*size, CGSizeZero));
 }
 
-/// Hooked after the game already asked, or before a player ever requests a custom size.
-/// DisplayManager owns the main connection; zero restores its natural surface on release.
-static void adopt_main_display(void) {
-    os_unfair_lock_lock(&unity_lock);
-    bool known = unity_display != nil;
-    os_unfair_lock_unlock(&unity_lock);
-    if (known) return;
+static id main_connection(void) {
     __unsafe_unretained Class manager = objc_lookUpClass("DisplayManager");
     __unsafe_unretained Class connection = objc_lookUpClass("DisplayConnection");
     SEL instance = NSSelectorFromString(@"Instance"), main = NSSelectorFromString(@"mainDisplay");
     if (!manager || !connection || !display_method(class_getClassMethod(manager, instance), @encode(id)) ||
-        !display_method(class_getInstanceMethod(manager, main), @encode(id))) return;
+        !display_method(class_getInstanceMethod(manager, main), @encode(id))) return nil;
     id shared = ((id (*)(Class, SEL))objc_msgSend)(manager, instance);
-    if (![shared respondsToSelector:main]) return;
+    if (![shared respondsToSelector:main]) return nil;
     id display = ((id (*)(id, SEL))objc_msgSend)(shared, main);
-    if (![display isKindOfClass:connection]) return;
+    if (![display isKindOfClass:connection]) return nil;
+    return display;
+}
+
+/// Hooked after the game already asked, or before a player ever requests a custom size.
+/// DisplayManager owns the main connection; zero restores its natural surface on release.
+static void adopt_main_display(void) {
+    os_unfair_lock_lock(&unity_lock);
+    bool known = display_confirmed && unity_display != nil;
+    os_unfair_lock_unlock(&unity_lock);
+    if (known) return;
+    id display = main_connection();
+    if (!display) return;
+    Class connection = objc_lookUpClass("DisplayConnection");
     CGSize size;
     NSString *source = nil;
     if (!read_display_request(display, connection, &size, &source)) return;
     os_unfair_lock_lock(&unity_lock);
-    if (!unity_display) {
+    if (unity_display == display) {
+        display_confirmed = true;
+        display_default_adopted = CGSizeEqualToSize(display_request, CGSizeZero);
+    } else if (!display_confirmed || !unity_display) {
         unity_display = display;
+        display_confirmed = true;
         display_requested = true;
         display_default_adopted = CGSizeEqualToSize(size, CGSizeZero);
         display_snapshot_source = source;
@@ -341,6 +379,8 @@ static _Atomic(int) surface_overrides;
 static bool surface_seen;
 static int32_t surface_raw_width, surface_raw_height;
 static MulgForcedSize surface_applied;
+static MulgForcedSize pendingSurface;
+static unsigned pendingTicks;
 
 static BOOL surface_params_type(const char *type) {
     static const char prefix[] = "{RenderingSurfaceParams=";
@@ -361,9 +401,10 @@ static void mulg_recreate_surface(id self, SEL _cmd, int32_t *params) {
             && target.width <= 16384 && target.height <= 16384;
         os_unfair_lock_lock(&unity_lock);
         // Only the main display: AirPlay/secondary connections keep their own sizes.
-        id main = unity_display;
+        id main = display_confirmed ? unity_display : nil;
         if (main && main != self) replace = false;
         if (!main || main == self) {
+            pendingTicks = 0;
             surface_seen = true;
             surface_raw_width = width; surface_raw_height = height;
             surface_applied = replace && (width != target.width || height != target.height)
@@ -415,12 +456,27 @@ BOOL mulg_graphics_unity_surface_apply(void) {
     MulgForcedSize target = mulg_graphics_forced_target();
     bool enabled = atomic_load(&forced_enabled) && target.width >= 32 && target.height >= 32;
     os_unfair_lock_lock(&unity_lock);
-    bool seen = surface_seen;
+    // A hook installed after Unity created the first surface has no sample.
+    // Ask for a rebuild on the next maintenance ticks, then stop until resize.
+    if (!surface_seen) {
+        if (!enabled || target.width != pendingSurface.width || target.height != pendingSurface.height) {
+            pendingSurface = target;
+            pendingTicks = 0;
+        }
+        BOOL retry = NO;
+        if (enabled && pendingTicks < 6) {
+            pendingTicks++;
+            retry = pendingTicks == 2 || pendingTicks == 6;
+        }
+        os_unfair_lock_unlock(&unity_lock);
+        if (retry) mulg_graphics_request_unity_surface_rebuild();
+        return retry;
+    }
     MulgForcedSize current = surface_applied.width > 0 ? surface_applied
         : (MulgForcedSize){ surface_raw_width, surface_raw_height };
     bool owned = surface_applied.width > 0;
     os_unfair_lock_unlock(&unity_lock);
-    if (!seen) return NO;
+
     // On: Unity's surface is not at the target yet. Off: Mulg's size is still in place.
     bool needed = enabled ? (current.width != target.width || current.height != target.height) : owned;
     if (!needed) return NO;
@@ -439,6 +495,7 @@ static bool surface_report(int *overrides, NSString **request) {
 
 static void surface_reset(void) {
     surface_seen = false;
+    pendingTicks = 0;
     surface_raw_width = surface_raw_height = 0;
     surface_applied = (MulgForcedSize){ 0, 0 };
 }
@@ -511,7 +568,7 @@ void mulg_graphics_reset_forced_resolution_for_testing(void) {
     variant = UnityNone; original = NULL;
     game_requested = false; game_width = game_height = 0; game_mode = 1; game_rate = (MulgUnityRefreshRate){ 0, 1 };
     applied_width = applied_height = 0;
-    unity_display = nil; display_requested = false;
+    unity_display = nil; display_confirmed = false; display_requested = false;
     display_request = display_applied = (CGSize){ 0, 0 };
     display_default_adopted = false; display_snapshot_source = @"none";
     surface_reset();

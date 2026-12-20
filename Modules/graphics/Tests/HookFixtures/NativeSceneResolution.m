@@ -12,6 +12,7 @@ typedef struct { float scale; int32_t main, extra, high, medium, low; float hdr,
 static Pipeline first = {0.65f}, second = {0.8f};
 static Pipeline *current = &first;
 static float width = 0.55f, height = 0.7f, boxed;
+static BOOL sceneOnly;
 static BOOL exportsReady, domainReady, rejectDynamic, invalidParameter, coupledScale;
 static unsigned int writes;
 static void *handles[8];
@@ -86,8 +87,8 @@ static void *method(void *value, const char *name, int count) {
 #undef PROPERTY
     }
     if (value == &graphicsClass && !strcmp(name, "get_currentRenderPipeline")) return &pipelineGetter;
-    if (value == &pipelineClass && !strcmp(name, "get_renderScale")) return &getScale;
-    if (value == &pipelineClass && !strcmp(name, "set_renderScale")) return &setScale;
+    if (value == &pipelineClass && !strcmp(name, sceneOnly ? "get_sceneRenderScale" : "get_renderScale")) return &getScale;
+    if (value == &pipelineClass && !strcmp(name, sceneOnly ? "set_sceneRenderScale" : "set_renderScale")) return &setScale;
     if (value == &buffersClass && !strcmp(name, "get_widthScaleFactor")) return &getWidth;
     if (value == &buffersClass && !strcmp(name, "get_heightScaleFactor")) return &getHeight;
     if (value == &buffersClass && !strcmp(name, "ResizeBuffers")) return &setBuffers;
@@ -180,6 +181,10 @@ static void resize_buffers(float w, float h) { width = w; height = h; }
 
 int main(void) { @autoreleasepool {
     assert(mulg_native_scene_probe() == MulgNativeSceneUnsupported && writes == 0);
+    mulg_native_scene_effect_target(3840, 2160);
+    assert(!mulg_native_scene_forced_effects(matching_group, YES));
+    assert(!mulg_native_scene_needs_pass_evidence());
+    assert(mulg_native_scene_effects_only(NO));
     nativeShadow.get = shadow_tier;
     nativeShadow.set = set_shadow_tier;
     nativeBuffers.width = buffer_w;
@@ -188,6 +193,7 @@ int main(void) { @autoreleasepool {
     mulg_native_scene_effect_target(3840, 2160);
     assert(!mulg_native_scene_forced_effects(matching_group, NO));
     assert(width == 0.55f && height == 0.7f && tier == 0);
+    assert(mulg_native_scene_needs_pass_evidence());
     acceptedWidth = 3840; acceptedHeight = 2160;
     assert(mulg_native_scene_forced_effects(matching_group, YES));
     assert(width == 0.55f && height == 0.7f && tier == 3);
@@ -196,6 +202,7 @@ int main(void) { @autoreleasepool {
     tier = 1; // Preserve a game override.
     assert(mulg_native_scene_effects_only(NO));
     assert(width == 0.55f && height == 0.7f && tier == 1);
+    assert(!mulg_native_scene_needs_pass_evidence());
     tier = 0;
     mulg_native_scene_effect_target(0, 0);
     exportsReady = YES;
@@ -343,6 +350,13 @@ int main(void) { @autoreleasepool {
     assert(mulg_native_scene_effects_only(NO) && nestedB.lighting == 0.75f && halfLighting);
     nested = NULL;
     for (unsigned int i = 1; i < 8; ++i) assert(!handles[i]);
+    sceneOnly = YES;
+    mulg_native_scene_effect_target(3072, 1728);
+    assert(mulg_native_scene_update(YES) == MulgNativeSceneApplied);
+    assert(first.scale == 1 && first.lighting == 1 && width == 1 && height == 1);
+    assert(mulg_native_scene_update(NO) == MulgNativeSceneRestored);
+    assert(first.scale == 0.7f && first.lighting == 0.5f && width == 0.8f);
+    sceneOnly = NO;
     // A renderer without GraphicsSettings must wait for Metal evidence,
     // revalidate on resize, and return both independent scale factors.
     interfaces.getter = NULL;
