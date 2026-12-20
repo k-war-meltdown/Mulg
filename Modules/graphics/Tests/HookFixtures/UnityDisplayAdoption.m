@@ -72,6 +72,26 @@ int main(void) { @autoreleasepool {
     mulg_graphics_set_forced_resolution(NO, 5120, 2880);
     assert(mulg_graphics_unity_display_apply() && CGSizeEqualToSize(received, CGSizeZero));
 
+    // A game can reset to natural size after launch. A secondary display
+    // must neither take over nor change the main connection's restore value.
+    mulg_graphics_set_forced_resolution(YES, 3072, 1728);
+    [display requestRenderingResolution:CGSizeZero];
+    assert(CGSizeEqualToSize(received, CGSizeMake(3072, 1728)));
+    DisplayConnection *other = [DisplayConnection new];
+    [other requestRenderingResolution:CGSizeMake(1280, 720)];
+    assert(CGSizeEqualToSize(received, CGSizeMake(1280, 720)));
+    assert(!mulg_graphics_unity_display_apply());
+    mulg_graphics_set_forced_resolution(NO, 0, 0);
+    assert(mulg_graphics_unity_display_apply() && CGSizeEqualToSize(received, CGSizeZero));
+#if defined(__arm64__)
+    atomic_store(&surface_hooked, true);
+    mulg_graphics_set_forced_resolution(YES, 3840, 2160);
+    unsigned retries = 0;
+    for (int i = 0; i < 50; i++) retries += mulg_graphics_unity_surface_apply();
+    assert(retries == 2);
+    atomic_store(&surface_hooked, false);
+#endif
+
     // Nonzero pre-existing requests also survive a trial; only the engine API writes them.
     mulg_graphics_reset_forced_resolution_for_testing();
     display->_requestedRenderingSize = CGSizeMake(1920, 1080);

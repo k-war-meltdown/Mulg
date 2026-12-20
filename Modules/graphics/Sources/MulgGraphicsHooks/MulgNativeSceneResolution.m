@@ -64,6 +64,13 @@ static const EffectSpec effects[] = {
     EFFECT(localShadowAtlasResolution, TypeInt32, 1),
     EFFECT(sceneRenderScale, TypeFloat, 1),
     EFFECT(lightingRenderScale, TypeFloat, 1),
+    EFFECT(lightBufferRenderScale, TypeFloat, 1),
+    EFFECT(gBufferRenderScale, TypeFloat, 1),
+    EFFECT(opaqueTextureRenderScale, TypeFloat, 1),
+    EFFECT(depthTextureRenderScale, TypeFloat, 1),
+    EFFECT(colorTextureRenderScale, TypeFloat, 1),
+    EFFECT(motionVectorRenderScale, TypeFloat, 1),
+    EFFECT(screenSpaceLightingRenderScale, TypeFloat, 1),
     EFFECT(deferredLightingRenderScale, TypeFloat, 1),
     EFFECT(directLightingRenderScale, TypeFloat, 1),
     EFFECT(indirectLightingRenderScale, TypeFloat, 1),
@@ -112,13 +119,23 @@ typedef struct {
 // Only reference-type settings are reversible. Never edit boxed struct copies.
 static const char *const effectOwners[] = {
     "get_lightingSettings", "get_shadowSettings", "get_reflectionSettings",
+    "get_renderingSettings", "get_shadowAtlasSettings", "get_renderTextureSettings",
     "get_graphicsSettings", "get_settings", "get_Settings"
 };
 enum { OwnerCount = sizeof effectOwners / sizeof *effectOwners };
 typedef struct { void *getter; uint32_t handle; BOOL checked; } EffectOwner;
 static int32_t shadowTarget, effectWidth, effectHeight;
 static MulgUnityPassCheck checkPass;
-static BOOL recheckPass;
+static BOOL recheckPass, needsPassEvidence;
+
+BOOL mulg_native_scene_needs_pass_evidence(void) { return needsPassEvidence; }
+
+// Only collect dependencies if a usable fallback actually consumes them.
+// Both the shared Unity path and custom publishers call this on the main thread.
+static BOOL matching_pass(void) {
+    needsPassEvidence = YES;
+    return checkPass(effectWidth, effectHeight);
+}
 
 void mulg_native_scene_effect_target(int32_t width, int32_t height) {
     if (checkPass && (width != effectWidth || height != effectHeight)) {
@@ -139,7 +156,7 @@ typedef struct {
     DynamicAPI dynamic;
     void *domain;
     void *pipeline;
-    BOOL builtin;
+    BOOL builtin, usesSceneProperty;
 } Capability;
 typedef struct {
     ScalarAPI scale;
@@ -529,7 +546,7 @@ static MulgNativeSceneState discover(Capability *capability, SceneMode mode) {
         float w, h;
         if (!read_dynamic(capability->dynamic, &w, &h)) return MulgNativeSceneUnsupported;
         if (((snapshot.dynamicOwned && recheckPass) || (w <= 1 && h <= 1 && (w < 1 || h < 1))) &&
-            !checkPass(effectWidth, effectHeight)) {
+            !matching_pass()) {
             reason = @"No matching Metal color/depth group at forced output";
             return MulgNativeSceneWaiting;
         }
@@ -549,6 +566,13 @@ static MulgNativeSceneState discover(Capability *capability, SceneMode mode) {
     if (capability->pipeline) {
         void *klass = api.objectClass(capability->pipeline);
         ScalarAPI candidate = { inherited_method(klass, "get_renderScale", 0), inherited_method(klass, "set_renderScale", 1) };
+        // Some custom SRPs expose only a scene-specific property. Require
+        // a complete pair on the same asset, never mix different properties.
+        if (!candidate.get && !candidate.set) {
+            capability->usesSceneProperty = YES;
+            candidate = (ScalarAPI){ inherited_method(klass, "get_sceneRenderScale", 0),
+                                     inherited_method(klass, "set_sceneRenderScale", 1) };
+        }
         if (!signature(candidate.get, NO, TypeFloat, 0) || !signature(candidate.set, NO, TypeVoid, 1)) {
             reason = @"The active renderer has no reversible, typed scene-scale property";
             return MulgNativeSceneUnsupported;
@@ -1071,7 +1095,7 @@ static MulgNativeSceneState update_scene(BOOL enabled, SceneMode mode) {
         if (snapshot.pipelineHandle) {
             if (shadowTarget) success = refresh_effect_owners(capability.pipeline);
             for (size_t i = 0; i < BuiltinShadow && success; ++i) {
-                if (effectsOnly && !strcmp(effects[i].name, "sceneRenderScale")) continue;
+                if ((effectsOnly || capability.usesSceneProperty) && !strcmp(effects[i].name, "sceneRenderScale")) continue;
                 success = update_effect(i, capability.pipeline);
             }
         }
@@ -1099,11 +1123,13 @@ static MulgNativeSceneState update_scene(BOOL enabled, SceneMode mode) {
 // it before handing over to any native adapter.
 static BOOL standalone;
 static BOOL standalone_update(BOOL enabled, SceneMode mode) {
+    needsPassEvidence = NO;
     if (enabled && checkPass && !has_snapshot() && !resolve_api()) {
         standalone = YES;
         BOOL canScale = mode == ForcedEffects && resolve_buffer_calls();
         BOOL canShadow = resolve_shadow_calls();
-        if ((!canScale && !canShadow) || !checkPass(effectWidth, effectHeight)) {
+        if (!canScale && !canShadow) checkPass(0, 0);
+        if ((!canScale && !canShadow) || !matching_pass()) {
             BOOL restored = restore_native_shadow();
             if (!restore_native_buffers() || !restored) {
                 state = MulgNativeSceneFailed;

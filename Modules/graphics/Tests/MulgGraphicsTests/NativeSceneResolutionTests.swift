@@ -10,11 +10,13 @@ struct NativeSceneResolutionTests {
         var availability: MulgNativeSceneState = .unsupported
         var ownsEngineValues = false
         var restoreAllowed = true
+        var overridden = false
         var requests: [Bool] = []
-        var diagnostics: [String: Any] { [:] }
+        var diagnostics: [String: Any] = [:]
         func probe() -> MulgNativeSceneState { availability }
         func apply(_ enabled: Bool) -> MulgNativeSceneState {
             requests.append(enabled)
+            if enabled && overridden { return .overridden }
             if enabled { ownsEngineValues = true; return .applied }
             if !restoreAllowed { return .failed }
             ownsEngineValues = false
@@ -48,6 +50,42 @@ struct NativeSceneResolutionTests {
         update(false)
         #expect(supported.requests == [true, false] && !controller.managesScene)
         #expect(controller.report["status"] as? String == "off")
+    }
+
+    @Test func forcedSceneRecoversAfterGamePresetRefresh() {
+        let adapter = Adapter()
+        adapter.availability = .ready
+        let controller = NativeSceneResolution(adapters: [adapter])
+        func tick(_ time: Double, width: Int = 3840, enabled: Bool = true) {
+            controller.reconcile(requested: enabled, outputForced: true, metalFXActive: false,
+                                 width: width, height: width * 9 / 16, now: time) {}
+        }
+        adapter.diagnostics = ["cameraUsesLayerSceneTarget": true, "cameraTargetWidth": 2292, "cameraTargetHeight": 1288]
+        tick(0)
+        #expect(controller.report["cameraMatchesRequestedSize"] as? Bool == false)
+        adapter.overridden = true
+        tick(1)
+        for _ in 0..<30 { tick(1.1) }
+        #expect(adapter.requests == [true, true])
+        adapter.overridden = false
+        adapter.diagnostics["cameraTargetWidth"] = 3840
+        adapter.diagnostics["cameraTargetHeight"] = 2160
+        tick(2)
+        #expect(controller.report["cameraMatchesRequestedSize"] as? Bool == true)
+        #expect(adapter.requests == [true, true, false, true])
+        #expect(controller.report["status"] as? String == "engineAccepted")
+        adapter.overridden = true
+        tick(3)
+        tick(4)
+        #expect(adapter.requests.count == 5)
+        adapter.overridden = false
+        tick(4, width: 5120)
+        #expect(controller.report["cameraMatchesRequestedSize"] as? Bool == false)
+        #expect(adapter.requests.suffix(2) == [false, true])
+        adapter.overridden = true
+        tick(5, width: 5120)
+        tick(5.1, width: 5120, enabled: false)
+        #expect(!controller.managesScene && adapter.requests.last == false)
     }
 
     @Test func failedRestorationDoesNotReleaseOwnershipOrRetryForever() {

@@ -25,6 +25,8 @@ BOOL mulg_native_scene_effects_only(BOOL enabled);
 /// Like effects_only, also own verified Unity scalable attachments until release.
 typedef BOOL (*MulgUnityPassCheck)(int32_t width, int32_t height);
 BOOL mulg_native_scene_forced_effects(MulgUnityPassCheck check, BOOL lightingOnly);
+/// Main-thread demand from the latest fallback control check.
+BOOL mulg_native_scene_needs_pass_evidence(void);
 MulgNativeSceneState mulg_native_scene_probe(void);
 MulgNativeSceneState mulg_native_scene_update(BOOL enabled);
 BOOL mulg_native_scene_owns_values(void);
@@ -34,6 +36,7 @@ NSDictionary<NSString *, id> *mulg_native_scene_report(void);
 MulgNativeSceneState mulg_post_process_scene_probe(void);
 MulgNativeSceneState mulg_post_process_scene_update(BOOL enabled);
 BOOL mulg_post_process_scene_owns_values(void);
+BOOL mulg_post_process_scene_drifted(void);
 NSDictionary<NSString *, id> *mulg_post_process_scene_report(void);
 MulgNativeSceneState mulg_post_process_output_update(BOOL enabled);
 BOOL mulg_post_process_output_owns_values(void);

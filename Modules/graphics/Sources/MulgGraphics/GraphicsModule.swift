@@ -75,6 +75,7 @@ public final class GraphicsModule: GameModule {
     /// Keeps a Unity pipeline's renderScale at 1.0 (the game can set it again from its options); nil for
     /// games without IL2CPP's exports.
     private var unityRenderScaleTimer: Timer?
+    private var scenePresetWatch: Timer?
     private var unityRenderScaleUnavailable = false
     private var unityRenderScaleMisses = 0
     private let nativeScene = NativeSceneResolution()
@@ -109,6 +110,8 @@ public final class GraphicsModule: GameModule {
             self.unityResolutionRetry = nil
             mulg_graphics_unity_graph(0, 0)
             _ = mulg_graphics_unity_pass_ready(0, 0)
+            self.scenePresetWatch?.invalidate()
+            self.scenePresetWatch = nil
             self.unityRenderScaleTimer?.invalidate()
             self.unityRenderScaleTimer = nil
         }
@@ -826,25 +829,24 @@ extension GraphicsModule {
             if !self.unityEffectsReady && output == nil && mulg_graphics_has_game_drawable() {
                 self.unityEffectsReady = true
             }
-            let rendering = enabled && !self.metalFXEnabled && !gameUpscaling && target.width > 1 && target.height > 1
+            let effects = self.unityEffectsReady && enabled && !self.metalFXEnabled && !gameUpscaling && target.width > 1 && target.height > 1
                 && (unityPlayer || self.nativeScene.managesScene || !self.unityRenderScaleUnavailable)
-            let effects = self.unityEffectsReady && rendering
             // A quality change can replace the active pipeline and its lighting values.
             // Discover the new asset after Unity has applied the selected quality.
             if effects && !self.unityRenderScaleUnavailable {
                 mulg_graphics_unity_quality_apply(self.context?.settings.mulg.graphics.unityHighestQuality == true)
             }
-            let track = rendering && unityPlayer
-            mulg_graphics_unity_graph(track ? target.width : 0, track ? target.height : 0)
             mulg_native_scene_effect_target(effects ? target.width : 0, effects ? target.height : 0)
             if !effects || (!nativeRequested && self.nativeScene.managesScene) {
                 guard mulg_native_scene_effects_only(false) else { return false }
             }
             self.nativeScene.reconcile(requested: nativeRequested, outputForced: enabled,
                                        metalFXActive: self.metalFXEnabled || gameUpscaling,
+                                       width: Int(target.width), height: Int(target.height),
                                        releaseEffects: { mulg_native_scene_effects_only(false) }) {
                 _ = mulg_graphics_unity_render_scale_apply(false)
             }
+            self.watchScenePreset(enabled: enabled && nativeRequested && !gameUpscaling && !self.metalFXEnabled)
             if !self.nativeScene.managesScene && !self.unityRenderScaleUnavailable {
                 if mulg_graphics_unity_render_scale_apply(enabled) == .unavailable {
                     self.unityRenderScaleMisses += 1
@@ -861,6 +863,11 @@ extension GraphicsModule {
             } else if !mulg_native_scene_effects_only(false) {
                 return false
             }
+            // Keep reflection and render-pass sampling off unless a verified
+            // control actually needs Metal evidence or diagnostics requested it.
+            let track = enabled && unityPlayer && !self.metalFXEnabled && !gameUpscaling &&
+                (mulg_native_scene_needs_pass_evidence() || self.context?.settings.mulg.diagnostics.debugGraphics == true)
+            mulg_graphics_unity_graph(track ? target.width : 0, track ? target.height : 0)
             if !effects && (!self.unityRenderScaleUnavailable || self.nativeScene.managesScene) {
                 mulg_graphics_unity_quality_apply(enabled && self.context?.settings.mulg.graphics.unityHighestQuality == true)
             }
@@ -883,6 +890,32 @@ extension GraphicsModule {
                                      !self.coreOnly && settings.mulg.graphics.nativeSceneResolution, nil)
                 if finished { self.unityRenderScaleTimer = nil }
                 return finished
+            }
+            if finished { timer.invalidate() }
+        }
+    }
+
+    // Detect a new low-resolution publication promptly without running the
+    // reflection, lighting or output checks at the same frequency.
+    private func watchScenePreset(enabled: Bool) {
+        guard enabled && mulg_post_process_scene_owns_values() else {
+            scenePresetWatch?.invalidate()
+            scenePresetWatch = nil
+            return
+        }
+        guard scenePresetWatch == nil else { return }
+        scenePresetWatch = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            let finished = MainActor.assumeIsolated {
+                guard let self, !self.closing else { return true }
+                guard !self.resizing, mulg_post_process_scene_drifted(),
+                      let settings = self.context?.settings, !self.coreOnly,
+                      settings.mulg.graphics.nativeSceneResolution,
+                      settings.mulg.graphics.forceRenderResolution,
+                      mulg_graphics_forced_resolution_enabled(), !self.metalFXEnabled else { return false }
+                if case .gameUsesOwnMetalFX? = self.blocker { return false }
+                let target = mulg_graphics_forced_target()
+                self.nativeScene.refreshPublishedScene(width: Int(target.width), height: Int(target.height))
+                return false
             }
             if finished { timer.invalidate() }
         }
