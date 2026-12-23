@@ -306,6 +306,18 @@ int main(int argc, char **argv) { @autoreleasepool {
         alarm(0);
         assert(take_presents(owner, &single) == nil && single == one);
         assert(atomic_load(&present_slot_mask) == 0);
+        // A single request must transfer directly from its slot to the caller
+        // and release its drawable as soon as the caller drops the request.
+        __weak id transferred;
+        @autoreleasepool {
+            MulgBufferPresent *request = [MulgBufferPresent new];
+            request.drawable = [NSObject new];
+            transferred = request.drawable;
+            hold_present(owner, request);
+        }
+        assert(transferred && take_presents(owner, &single) == nil && single.drawable == transferred);
+        single = nil;
+        assert(!transferred && !atomic_load(&pending_presents));
         NSMutableArray *expected = [NSMutableArray new];
         // Includes overflow: address filtering must preserve cross-storage order.
         for (int i = 0; i < kPresentSlots + 1; i++) {

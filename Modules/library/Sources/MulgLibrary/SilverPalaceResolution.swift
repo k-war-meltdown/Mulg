@@ -192,13 +192,13 @@ public enum UnrealResolution {
     // Engine forks ship different sets of console variables. Require evidence
     // of both controls before changing either one. Only inspect the mapped
     // string table, never copy or search the entire executable at game launch.
-    static func hasMobileRenderControls(in image: Data) -> Bool {
-        guard image.startIndex == 0, let commands = try? MachOImage.loadCommands(in: image) else { return false }
+    static func mobileRenderWork(in image: Data, checkStreaming: Bool) -> RenderWork {
+        guard image.startIndex == 0, let commands = try? MachOImage.loadCommands(in: image) else { return .standard }
         let header = MemoryLayout<segment_command_64>.size
         let stride = MemoryLayout<section_64>.size
         for segment in commands where segment.command == UInt32(LC_SEGMENT_64) && segment.size >= header {
             let count = Int(image.uint32(at: segment.offset + 64))
-            guard count <= (segment.size - header) / stride else { return false }
+            guard count <= (segment.size - header) / stride else { return .standard }
             for index in 0..<count {
                 let section = segment.offset + header + index * stride
                 guard image[section..<(section + 16)].starts(with: "__ustring\0".utf8),
@@ -206,30 +206,39 @@ public enum UnrealResolution {
                 let start = Int(image.uint32(at: section + 48))
                 let size = image.uint64(at: section + 40)
                 guard size > 0, size <= 32 * 1024 * 1024, start <= image.count,
-                      Int(size) <= image.count - start else { return false }
+                      Int(size) <= image.count - start else { return .standard }
                 let range = start..<(start + Int(size))
-                return RenderWork.parallelMobile.commands.split(separator: "\n").allSatisfy { line in
+                func supported(_ line: Substring) -> Bool {
                     let name = String(line.prefix { $0 != "=" }) + "\0"
                     guard let key = name.data(using: .utf16LittleEndian) else { return false }
                     return image.range(of: key, in: range) != nil
                 }
+                guard RenderWork.parallelMobile.commands.split(separator: "\n").allSatisfy(supported) else {
+                    return .standard
+                }
+                return checkStreaming && supported(RenderWork.streamingCommand[...]) ? .parallelStreaming : .parallelMobile
             }
         }
-        return false
+        return .standard
     }
 
-    private static func supportsMobileRenderWork(_ bundle: URL) -> Bool {
+    private static func mobileRenderWork(_ bundle: URL, checkStreaming: Bool) -> RenderWork {
         guard let executable = Bundle(url: bundle)?.executableURL?.resolvingSymlinksInPath(),
               executable.deletingLastPathComponent().path == bundle.resolvingSymlinksInPath().path,
               (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              let image = try? Data(contentsOf: executable, options: .alwaysMapped) else { return false }
-        return hasMobileRenderControls(in: image)
+              let image = try? Data(contentsOf: executable, options: .alwaysMapped) else { return .standard }
+        return mobileRenderWork(in: image, checkStreaming: checkStreaming)
     }
 
-    private enum RenderWork: CaseIterable {
-        case standard, parallelMobile
+    enum RenderWork: CaseIterable {
+        case standard, parallelMobile, parallelStreaming
+
+        // This fork's texture streamer tracks hazards on its own. Avoid draining
+        // the RHI thread on each streaming lock while loading high-resolution mips.
+        static let streamingCommand = "r.FlushRHIThreadOnSTreamingTextureLocks=0\n"
 
         var commands: String {
+            if self == .parallelStreaming { return Self.parallelMobile.commands + Self.streamingCommand }
             guard self == .parallelMobile else { return "" }
             // Mobile RDG has its own gate. Let UE choose eligible passes and
             // honor the platform's execution mode. Keep serial command lists
@@ -325,10 +334,12 @@ public enum UnrealResolution {
             let active = tune ? ProcessInfo.processInfo.activeProcessorCount : 0
             let scheduling: Scheduling = tune ? .select(fast: fast, active: active,
                 silver: identifier == SilverPalaceResolution.identifier) : .legacy
+            let checkStreaming = identifier == SilverPalaceResolution.identifier && (size?.height ?? 0) >= 2160
+            let work: RenderWork = canParallelizeMobile(fast: fast, active: active)
+                ? mobileRenderWork(bundleURL, checkStreaming: checkStreaming) : .standard
             try prepareEngine(directory: directory, identifier: identifier, size: size, target: target,
                               scheduling: scheduling, nativePacing: ue5, allowOverlap: !settings.mulg.display.lowLatency,
-                              parallelMobile: canParallelizeMobile(fast: fast, active: active)
-                                && supportsMobileRenderWork(bundleURL))
+                              renderWork: work)
         } catch {
             try? UnrealFrameLimit.prepare(directory: directory, target: target)
             throw error
@@ -338,7 +349,7 @@ public enum UnrealResolution {
 
     static func prepareEngine(directory: URL, identifier: String,
                               size: (width: Int, height: Int)?, target: Int?, scheduling: Scheduling,
-                              nativePacing: Bool = true, allowOverlap: Bool = false, parallelMobile: Bool = false) throws {
+                              nativePacing: Bool = true, allowOverlap: Bool = false, renderWork: RenderWork = .standard) throws {
         let files = FileManager.default
         let file = directory.appendingPathComponent("Engine.ini")
         let silver = identifier == SilverPalaceResolution.identifier
@@ -358,10 +369,13 @@ public enum UnrealResolution {
             if customized(pacing.commands) {
                 pacing = customized(Pacing.native.commands) ? .original : .native
             }
-            let useParallel = parallelMobile && policy != .legacy
+            let useParallel = renderWork != .standard && policy != .legacy
                 && !customized(RenderWork.parallelMobile.commands)
                 && !customized("r.RDG.ParallelExecute\nr.RDG.ImmediateMode\nr.RHICmdBypass")
-            return resolution + rateBlock(target, policy, pacing, useParallel ? .parallelMobile : .standard)
+            let stream = renderWork == .parallelStreaming && silver && (size?.height ?? 0) >= 2160
+                && !customized(RenderWork.streamingCommand)
+            let work: RenderWork = useParallel ? (stream ? .parallelStreaming : .parallelMobile) : .standard
+            return resolution + rateBlock(target, policy, pacing, work)
         }
         guard files.fileExists(atPath: file.path) else {
             let requested = request(existing: "")

@@ -73,17 +73,23 @@ import MulgContracts
             return data
         }
         let valid = try image(gate + "\0" + batching + "\0")
-        #expect(UnrealResolution.hasMobileRenderControls(in: valid))
-        #expect(!UnrealResolution.hasMobileRenderControls(in: Data()))
-        #expect(try !UnrealResolution.hasMobileRenderControls(in: image(gate + "\0")))
-        #expect(try !UnrealResolution.hasMobileRenderControls(in: image(gate + "Other\0" + batching + "\0")))
+        func work(_ data: Data) -> UnrealResolution.RenderWork {
+            UnrealResolution.mobileRenderWork(in: data, checkStreaming: true)
+        }
+        let streaming = try image(gate + "\0" + batching + "\0r.FlushRHIThreadOnSTreamingTextureLocks\0")
+        #expect(work(streaming) == .parallelStreaming)
+        #expect(UnrealResolution.mobileRenderWork(in: streaming, checkStreaming: false) == .parallelMobile)
+        #expect(work(valid) == .parallelMobile)
+        #expect(work(Data()) == .standard)
+        #expect(try work(image(gate + "\0")) == .standard)
+        #expect(try work(image(gate + "Other\0" + batching + "\0")) == .standard)
         var short = valid
         short.setUInt32(2, at: 144)
-        #expect(!UnrealResolution.hasMobileRenderControls(in: short))
+        #expect(work(short) == .standard)
         for field in [96, 144, 148, 152] {
             var broken = valid
             broken.setUInt32(.max, at: field)
-            #expect(!UnrealResolution.hasMobileRenderControls(in: broken))
+            #expect(work(broken) == .standard)
         }
     }
 
@@ -97,10 +103,11 @@ import MulgContracts
         let commands = "r.RDG.ParallelMobile=1\nr.RHICmd.ParallelTranslate.CombineSingleAndParallel=0\n"
         for id in ["com.example.generic", SilverPalaceResolution.identifier] {
             func apply(_ enabled: Bool, target: Int? = 120, native: Bool = true,
-                       policy: UnrealResolution.Scheduling = .parallel) throws -> String {
+                       policy: UnrealResolution.Scheduling = .parallel, streaming: Bool = false,
+                       height: Int = 2160) throws -> String {
                 try UnrealResolution.prepareEngine(directory: folder, identifier: id,
-                    size: target == nil ? nil : (3840, 2160), target: target, scheduling: policy,
-                    nativePacing: native, allowOverlap: true, parallelMobile: enabled)
+                    size: target == nil ? nil : (3840, height), target: target, scheduling: policy,
+                    nativePacing: native, allowOverlap: true, renderWork: enabled ? (streaming ? .parallelStreaming : .parallelMobile) : .standard)
                 return try String(contentsOf: file, encoding: .utf8)
             }
             try original.write(to: file)
@@ -108,7 +115,21 @@ import MulgContracts
             let enabled = try apply(true)
             #expect(enabled.components(separatedBy: commands).count == 2)
             #expect(enabled.replacingOccurrences(of: commands, with: "") == previous)
+            let flush = "r.FlushRHIThreadOnSTreamingTextureLocks=0\n"
+            let streaming = try apply(true, streaming: true)
+            #expect(streaming == (id == SilverPalaceResolution.identifier
+                ? enabled.replacingOccurrences(of: commands, with: commands + flush) : enabled))
+            #expect(try apply(true, streaming: true) == streaming)
+            #expect(try !apply(true, streaming: true, height: 1440).contains(flush))
             #expect(try apply(true) == enabled)
+            let customFlush = original + Data("r.FlushRHIThreadOnStreamingTextureLocks = 1\r\n".utf8)
+            try customFlush.write(to: file)
+            let configured = try apply(true, streaming: true)
+            #expect(configured.contains(commands) && !configured.contains(flush))
+            _ = try apply(false, target: nil)
+            #expect(try Data(contentsOf: file) == customFlush)
+            try original.write(to: file)
+            _ = try apply(true, streaming: true)
             #expect(try apply(false) == previous)
             #expect(try !apply(true, native: false).contains(commands))
             #expect(try !apply(true, policy: .legacy).contains(commands))
