@@ -128,5 +128,67 @@ struct NativeSceneResolutionTests {
             try run(binary.path, [])
         }
     }
+
+    /// The picked size keeps its shape at every window size, although Unity's view starts upright.
+    @Test func unityPictureKeepsItsProportionsWhenResized() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let binary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: binary) }
+        func run(_ executable: String, _ arguments: [String]) throws -> String {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.standardOutput = pipe; process.standardError = pipe
+            try process.run()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0, Comment(rawValue: output))
+            return output
+        }
+        let sdk = try run("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = root.appendingPathComponent("Modules/graphics/Sources/MulgGraphicsHooks")
+        _ = try run("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-target", "arm64-apple-ios17.0-macabi", "-isysroot", sdk,
+            "-iframework", sdk + "/System/iOSSupport/System/Library/Frameworks", "-fobjc-arc", "-fblocks", "-w",
+            "-I", source.path, "-I", source.appendingPathComponent("include").path,
+            "-I", root.appendingPathComponent("Modules/engine/Sources/MulgEngineHooks/include").path,
+            root.appendingPathComponent("Modules/graphics/Tests/HookFixtures/UnityOrientation.m").path,
+            "-framework", "UIKit", "-framework", "MetalKit", "-framework", "Metal", "-framework", "QuartzCore",
+            "-framework", "Foundation", "-framework", "CoreGraphics", "-o", binary.path])
+        _ = try run(binary.path, [])
+    }
+
+    /// Each build stands for another game version: other addresses, registers and field offsets.
+    @Test(arguments: [["-O1"], ["-O2"], ["-Os", "-DGAP=8"], ["-O3", "-DGAP=16"], ["-Oz", "-DGAP=24"],
+                      ["-O2", "-DBRANCHED_INDEX"], ["-Os", "-DOPTIONAL_OBJECT"], ["-O2", "-DGETTER_ARGUMENT"],
+                      ["-O2", "-DNO_PUBLISHER"], ["-O2", "-DTWO_PUBLISHERS"]])
+    func sceneScaleIsFoundInAnyEngineVersion(flags: [String]) throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let source = root.appendingPathComponent("Modules/graphics/Sources/MulgGraphicsHooks")
+        let fixtures = root.appendingPathComponent("Modules/graphics/Tests/HookFixtures")
+        let engine = work.appendingPathComponent("engine.o"), binary = work.appendingPathComponent("discovery")
+        func run(_ executable: String, _ arguments: [String]) throws {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.standardOutput = pipe; process.standardError = pipe
+            try process.run()
+            let output = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0, Comment(rawValue: String(decoding: output, as: UTF8.self)))
+        }
+        try run("/usr/bin/xcrun", ["clang"] + flags + ["-c",
+            fixtures.appendingPathComponent("ScenePublisherEngine.c").path, "-o", engine.path])
+        try run("/usr/bin/xcrun", ["clang", "-fobjc-arc", "-fblocks", "-I", source.appendingPathComponent("include").path,
+            fixtures.appendingPathComponent("ScenePublisherDiscovery.m").path,
+            source.appendingPathComponent("MulgMobilePresetSceneResolution.m").path, engine.path,
+            "-framework", "Foundation", "-framework", "CoreGraphics", "-o", binary.path])
+        let refused = flags.contains("-DNO_PUBLISHER") || flags.contains("-DGETTER_ARGUMENT") ? ["not found"] : flags.contains("-DTWO_PUBLISHERS") ? ["ambiguous"] : []
+        try run(binary.path, refused)
+    }
     #endif
 }

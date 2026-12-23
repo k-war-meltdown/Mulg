@@ -1,6 +1,7 @@
 // Unity targetFrameRate access, including ARM64 players that strip IL2CPP exports.
 #import "MulgDisplayHooks.h"
 #include <dlfcn.h>
+#include "../../../engine/Sources/MulgEngineHooks/MulgUnitySymbols.h"
 #include "../../../engine/Sources/MulgEngineHooks/MulgUnityCallPair.h"
 
 static void (*set_target_frame_rate)(int32_t);
@@ -10,7 +11,7 @@ static const char *const getterName = "UnityEngine.Application::get_targetFrameR
 
 BOOL mulg_display_unity_frame_rate_resolve(void) {
     if (set_target_frame_rate && get_target_frame_rate) return YES;
-    ResolveInternalCall resolve = (ResolveInternalCall)dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+    ResolveInternalCall resolve = (ResolveInternalCall)mulg_unity_symbol("il2cpp_resolve_icall");
     static MulgUnityCallPair pair;
     if (!resolve) resolve = mulg_unity_pair_resolver(&pair, setterName, getterName);
     if (!resolve) return NO;

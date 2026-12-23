@@ -17,6 +17,7 @@
 #import "MulgGraphicsHooks.h"
 #import <MulgEngineHooks.h>
 #include <dlfcn.h>
+#include "../../../engine/Sources/MulgEngineHooks/MulgUnitySymbols.h"
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <math.h>
@@ -24,6 +25,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <os/lock.h>
 #include <os/log.h>
 
@@ -116,8 +118,8 @@ MulgUnityResolutionState mulg_graphics_unity_resolution_install(void) {
     UnityVariant current = variant;
     os_unfair_lock_unlock(&unity_lock);
     if (current != UnityNone) return MulgUnityResolutionInstalled;
-    ResolveCall resolve = (ResolveCall)dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
-    AddCall add = (AddCall)dlsym(RTLD_DEFAULT, "il2cpp_add_internal_call");
+    ResolveCall resolve = (ResolveCall)mulg_unity_symbol("il2cpp_resolve_icall");
+    AddCall add = (AddCall)mulg_unity_symbol("il2cpp_add_internal_call");
     if (!resolve || !add) return MulgUnityResolutionUnavailable;
     const struct { const char *name; UnityVariant variant; const void *replacement; } candidates[] = {
         { kInjected, UnityInjected, (const void *)mulg_set_injected },
@@ -381,6 +383,29 @@ static int32_t surface_raw_width, surface_raw_height;
 static MulgForcedSize surface_applied;
 static MulgForcedSize pendingSurface;
 static unsigned pendingTicks;
+/// Unity compares the surface with the engine's own request before each frame, and rebuilds it (with
+/// an extra full frame) while they differ. When the engine keeps its size, a forced surface would be
+/// rebuilt forever: after a few identical rebuilds in a row, leave it to the engine's request.
+static struct {
+    MulgForcedSize raw, target;
+    uint64_t last;
+    unsigned repeats;
+    bool yielded;
+} surface_loop;
+static bool surface_may_replace(MulgForcedSize raw, MulgForcedSize target) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (raw.width != surface_loop.raw.width || raw.height != surface_loop.raw.height
+        || target.width != surface_loop.target.width || target.height != surface_loop.target.height) {
+        surface_loop.raw = raw; surface_loop.target = target;
+        surface_loop.repeats = 0; surface_loop.yielded = false;
+    } else if (now - surface_loop.last < 250000000) {
+        // Only to the same shape. The engine's own size on its side would be shown squashed.
+        double shape = raw.height > 0 && target.width > 0 ? (double)raw.width / raw.height * target.height / target.width : 0;
+        if (++surface_loop.repeats >= 3 && fabs(shape - 1) < 0.02) surface_loop.yielded = true;
+    } else surface_loop.repeats = 0;
+    surface_loop.last = now;
+    return !surface_loop.yielded;
+}
 
 static BOOL surface_params_type(const char *type) {
     static const char prefix[] = "{RenderingSurfaceParams=";
@@ -403,6 +428,7 @@ static void mulg_recreate_surface(id self, SEL _cmd, int32_t *params) {
         // Only the main display: AirPlay/secondary connections keep their own sizes.
         id main = display_confirmed ? unity_display : nil;
         if (main && main != self) replace = false;
+        else if (!surface_may_replace((MulgForcedSize){ width, height }, target)) replace = false;
         if (!main || main == self) {
             pendingTicks = 0;
             surface_seen = true;
@@ -475,7 +501,10 @@ BOOL mulg_graphics_unity_surface_apply(void) {
     MulgForcedSize current = surface_applied.width > 0 ? surface_applied
         : (MulgForcedSize){ surface_raw_width, surface_raw_height };
     bool owned = surface_applied.width > 0;
+    // The engine kept its own size: another rebuild would end the same way.
+    bool yielded = surface_loop.yielded && surface_loop.target.width == target.width && surface_loop.target.height == target.height;
     os_unfair_lock_unlock(&unity_lock);
+    if (enabled && yielded) return NO;
 
     // On: Unity's surface is not at the target yet. Off: Mulg's size is still in place.
     bool needed = enabled ? (current.width != target.width || current.height != target.height) : owned;
@@ -495,6 +524,7 @@ static bool surface_report(int *overrides, NSString **request) {
 
 static void surface_reset(void) {
     surface_seen = false;
+    memset(&surface_loop, 0, sizeof surface_loop);
     pendingTicks = 0;
     surface_raw_width = surface_raw_height = 0;
     surface_applied = (MulgForcedSize){ 0, 0 };

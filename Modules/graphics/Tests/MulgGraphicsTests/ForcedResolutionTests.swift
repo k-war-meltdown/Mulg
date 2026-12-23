@@ -55,14 +55,19 @@ struct ForcedResolutionTests {
             fixedSize: (0, 2160)) == nil)
     }
 
-    @Test("Retina off follows the current view size independently of the selected resolution")
+    @Test("Retina off follows the current view size unless a pixel size was picked")
     func retinaRenderSurface() throws {
         var settings = GameSettings()
         settings.resolution = ResolutionMode.native4K.rawValue
         #expect(GraphicsModule.renderSurfaceHeight(settings) == 2160)
         settings.mulg.display.retina = false
-        #expect(GraphicsModule.renderSurfaceHeight(settings) == -1)
+        #expect(GraphicsModule.renderSurfaceHeight(settings) == 2160)
+        // The window from the Star Rail report: 4K was rendered at 2115 x 1190.
+        let picked = try #require(GraphicsModule.forcedTarget(settings, points: CGSize(width: 2115, height: 1190), screenScale: 1))
+        #expect(picked.width == 3840 && picked.height == 2160)
         settings.resolution = ResolutionMode.auto.rawValue
+        let window = try #require(GraphicsModule.forcedTarget(settings, points: CGSize(width: 2115, height: 1190), screenScale: 2))
+        #expect(window.width == 2115 && window.height == 1190)
         #expect(GraphicsModule.renderSurfaceHeight(settings) == -1)
         let before = try #require(GraphicsModule.forcedTarget(points: CGSize(width: 1600, height: 900), renderHeight: nil, scale: 1))
         let after = try #require(GraphicsModule.forcedTarget(points: CGSize(width: 1200, height: 800), renderHeight: nil, scale: 1))

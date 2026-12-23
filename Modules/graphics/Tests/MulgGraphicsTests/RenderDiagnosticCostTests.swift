@@ -4,7 +4,7 @@ import Testing
 
 @Suite("Render-path regression checks")
 struct RenderDiagnosticCostTests {
-    @Test(arguments: ["RenderDiagnosticCost.m", "FrameSubmission.m", "PresentationBookkeeping.m"])
+    @Test(arguments: ["RenderDiagnosticCost.m", "FrameSubmission.m", "PresentationBookkeeping.m", "PurgeableResources.m"])
     func productionHooksKeepAccurateCountersAndFramePacing(_ fixture: String) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

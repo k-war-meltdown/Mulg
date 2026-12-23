@@ -25,7 +25,7 @@ public struct ScreenGeometry: Sendable, Equatable {
         if settings.mulg.graphics.menuCompatibility {
             // Use the window's backing scale, independent of fixed or inverted presets.
             self.init(mode: .resizable, width: Double(settings.windowWidth), height: Double(settings.windowHeight),
-                      scale: settings.mulg.display.retina ? 0 : 1)
+                      scale: settings.usesPixelDensity ? 0 : 1)
             return
         }
         let resolution = ResolutionMode(setting: settings.resolution)
@@ -49,7 +49,7 @@ public struct ScreenGeometry: Sendable, Equatable {
         let height = inverted ? baseWidth : baseHeight
         // Automatic renders the window's own pixels: 0 tells the screen hooks to use the window's real scale,
         // not a render scale left over from another mode.
-        let scale = !settings.mulg.display.retina ? 1
+        let scale = !settings.usesPixelDensity ? 1
             : resolution == .off ? 0
             : mode == .resizable && resolution == .auto ? 0
             : device?.scale ?? resolution.fixedScale ?? (settings.customScaler > 0 ? settings.customScaler : 1)

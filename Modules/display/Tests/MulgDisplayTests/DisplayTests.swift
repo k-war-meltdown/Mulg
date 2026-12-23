@@ -112,7 +112,7 @@ struct ScreenGeometryTests {
         #expect(ScreenGeometry(settings: settings).scale == 0)
     }
 
-    @Test("Retina off reports one pixel per point without changing the selected geometry")
+    @Test("Retina off reports one pixel per point, except where a pixel size was picked")
     func retinaScaleAcrossResolutionModes() {
         var settings = GameSettings()
         settings.windowWidth = 1200; settings.windowHeight = 800; settings.customScaler = 2
@@ -122,7 +122,7 @@ struct ScreenGeometryTests {
             let on = ScreenGeometry(settings: settings)
             settings.mulg.display.retina = false
             let off = ScreenGeometry(settings: settings)
-            #expect(off.scale == 1)
+            #expect(off.scale == (mode.namesPixelSize ? on.scale : 1))
             #expect(off.mode == on.mode && off.width == on.width && off.height == on.height)
             settings.mulg.display.retina = true
             #expect(ScreenGeometry(settings: settings) == on)
@@ -690,6 +690,41 @@ struct UnityFrameRateUnlockTests {
 }
 
 #if os(macOS) && !targetEnvironment(macCatalyst)
+@Suite("Display links from the screen and the window scene")
+struct ScreenDisplayLinkTests {
+    /// Unity players built for iOS 27 run the game on a link the CADisplayLink class method never sees.
+    @Test func followTheSameFrameRateRules() throws {
+        let modules = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let hooks = modules.appendingPathComponent("display/Sources/MulgDisplayHooks")
+        let engine = modules.appendingPathComponent("engine/Sources/MulgEngineHooks")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: output) }
+        func run(_ executable: String, _ arguments: [String]) throws -> (Int32, String) {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: executable); process.arguments = arguments
+            process.standardOutput = pipe; process.standardError = pipe
+            try process.run()
+            let text = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: text, as: UTF8.self))
+        }
+        let sdk = try run("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"]).1
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = try run("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-target", "arm64-apple-ios17.0-macabi",
+            "-isysroot", sdk, "-iframework", sdk + "/System/iOSSupport/System/Library/Frameworks", "-fobjc-arc", "-fblocks",
+            "-I", hooks.path, "-I", hooks.appendingPathComponent("include").path,
+            "-I", engine.appendingPathComponent("include").path,
+            modules.appendingPathComponent("display/Tests/HookFixtures/ScreenDisplayLinks.m").path,
+            hooks.appendingPathComponent("MulgDisplayConfig.m").path, hooks.appendingPathComponent("MulgFrameRateHooks.m").path,
+            hooks.appendingPathComponent("MulgScreenHooks.m").path, engine.appendingPathComponent("MulgSwizzle.m").path,
+            "-framework", "UIKit", "-framework", "QuartzCore", "-framework", "Foundation", "-o", output.path])
+        try #require(build.0 == 0, Comment(rawValue: build.1))
+        let result = try run(output.path, [])
+        #expect(result.0 == 0, Comment(rawValue: result.1))
+    }
+}
+
 @Suite("Stripped Unity frame-rate resolver")
 struct StrippedUnityFrameRateTests {
     @Test func validatesCachedWrappersAndRejectsMalformedOrAmbiguousCode() throws {

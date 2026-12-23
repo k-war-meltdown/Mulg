@@ -3,6 +3,7 @@
 #import "MulgNativeSceneResolution.h"
 #include "../../../engine/Sources/MulgEngineHooks/MulgUnityCallPair.h"
 #include <dlfcn.h>
+#include "../../../engine/Sources/MulgEngineHooks/MulgUnitySymbols.h"
 #include <mach/mach_vm.h>
 #include <mach/mach.h>
 #include <math.h>
@@ -181,7 +182,7 @@ static BOOL valid_scale(float x) { return isfinite(x) && x >= 0.01f && x <= 4.0f
 
 static BOOL resolve_api(void) {
     if (apiReady) return YES;
-#define LOAD(field, name) api.field = dlsym(RTLD_DEFAULT, name)
+#define LOAD(field, name) api.field = mulg_unity_symbol(name)
     LOAD(domain, "il2cpp_domain_get"); LOAD(attach, "il2cpp_thread_attach");
     LOAD(assemblies, "il2cpp_domain_get_assemblies"); LOAD(image, "il2cpp_assembly_get_image");
     LOAD(klass, "il2cpp_class_from_name"); LOAD(method, "il2cpp_class_get_method_from_name");
@@ -788,7 +789,7 @@ static BOOL resolve_shadow_calls(void) {
     const char *setter = "UnityEngine.QualitySettings::set_shadowResolution(UnityEngine.ShadowResolution)";
     const char *getter = "UnityEngine.QualitySettings::get_shadowResolution()";
     static MulgUnityCallPair pair;
-    ResolveInternalCall resolve = (ResolveInternalCall)dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+    ResolveInternalCall resolve = (ResolveInternalCall)mulg_unity_symbol("il2cpp_resolve_icall");
     void *get = NULL, *set = NULL;
     if (resolve) {
         get = resolve(getter);
@@ -851,7 +852,7 @@ static struct {
 
 static BOOL resolve_buffer_calls(void) {
     if (nativeBuffers.resize) return YES;
-    ResolveInternalCall resolve = (ResolveInternalCall)dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+    ResolveInternalCall resolve = (ResolveInternalCall)mulg_unity_symbol("il2cpp_resolve_icall");
     if (!resolve) return NO;
     void *w = resolve("UnityEngine.ScalableBufferManager::get_widthScaleFactor()");
     void *h = resolve("UnityEngine.ScalableBufferManager::get_heightScaleFactor()");

@@ -41,7 +41,7 @@ public final class DisplayModule: GameModule {
     /// features are switched off. Without these hooks Metal gets a large drawable while the
     /// renderer still sizes its viewport for the ordinary screen (the top-left-quarter bug).
     public func prepareCore(_ context: ModuleContext) throws -> Bool {
-        guard context.settings.targetRenderHeight != nil || !context.settings.mulg.display.retina else { return false }
+        guard context.settings.targetRenderHeight != nil || !context.settings.usesPixelDensity else { return false }
         coreOnly = true
         try prepare(context)
         return true
@@ -165,6 +165,8 @@ public final class DisplayModule: GameModule {
         (.edrHeadroom, "UIScreen.potentialEDRHeadroom", false),
         (.displayLinkRate, "CADisplayLink.setPreferredFrameRateRange:", false),
         (.displayLinkCreation, "CADisplayLink.displayLinkWithTarget:selector:", false),
+        (.screenDisplayLinkCreation, "UIScreen.displayLinkWithTarget:selector:", false),
+        (.sceneDisplayLinkCreation, "UIWindowScene.displayLinkWithTarget:selector:", false),
         (.metalKitViewRate, "MTKView.setPreferredFramesPerSecond:", false)
     ]
 

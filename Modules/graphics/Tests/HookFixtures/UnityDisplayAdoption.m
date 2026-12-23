@@ -46,6 +46,20 @@ MulgSwizzleResult mulg_swizzle_checked_owned(const char *owner, Class cls, SEL s
     return MulgSwizzleResultReplaced;
 }
 
+#if defined(__arm64__)
+static int32_t engineWidth, engineHeight, builtWidth, builtHeight;
+static int rebuilds;
+static void surfaceBuilt(id self, SEL _cmd, int32_t *params) {
+    (void)self; (void)_cmd;
+    builtWidth = params[1]; builtHeight = params[2]; rebuilds++;
+}
+static void unityFrame(id display) {
+    if (builtWidth == engineWidth && builtHeight == engineHeight) return;
+    int32_t params[10] = {1, engineWidth, engineHeight};
+    mulg_recreate_surface(display, @selector(description), params);
+}
+#endif
+
 int main(void) { @autoreleasepool {
     CGSize rounded = CGSizeMake(1863, 1049);
     CGFloat scale = nextafter(2160.0 / rounded.height, INFINITY);
@@ -90,6 +104,30 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 50; i++) retries += mulg_graphics_unity_surface_apply();
     assert(retries == 2);
     atomic_store(&surface_hooked, false);
+
+    // Unity compares its surface with the engine's own request before every frame, and rebuilds it
+    // (drawing an extra frame) while they differ. A forced surface must not keep them apart.
+    mulg_graphics_reset_forced_resolution_for_testing();
+    mulg_graphics_set_forced_resolution(YES, 3840, 2160);
+    previous_recreate_surface = surfaceBuilt;
+    engineWidth = 1920; engineHeight = 1080;
+    for (int frame = 0; frame < 300; frame++) unityFrame(display);
+    assert(rebuilds <= 5);
+    assert(builtWidth == engineWidth && builtHeight == engineHeight);
+    int settled = rebuilds;
+    atomic_store(&surface_hooked, true);
+    for (int i = 0; i < 10; i++) assert(!mulg_graphics_unity_surface_apply());
+    atomic_store(&surface_hooked, false);
+    // The engine accepts the picked size: one rebuild, at that size.
+    engineWidth = 3840; engineHeight = 2160;
+    for (int frame = 0; frame < 300; frame++) unityFrame(display);
+    assert(rebuilds == settled + 1 && builtWidth == 3840 && builtHeight == 2160);
+    // Single rebuilds far apart (a resize, a rotation) still get the forced size.
+    mulg_graphics_reset_forced_resolution_for_testing();
+    mulg_graphics_set_forced_resolution(YES, 3840, 2160);
+    int32_t single[10] = {1, 1920, 1080};
+    mulg_recreate_surface(display, @selector(description), single);
+    assert(builtWidth == 3840 && builtHeight == 2160);
 #endif
 
     // Nonzero pre-existing requests also survive a trial; only the engine API writes them.
