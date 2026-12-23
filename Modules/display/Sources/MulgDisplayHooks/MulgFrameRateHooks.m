@@ -40,6 +40,8 @@ typedef id (*InitWithCoder)(id, SEL, NSCoder *);
 static IMP previous_set_range;
 static IMP previous_set_fps;
 static IMP previous_factory;
+static IMP previous_screen_factory;
+static IMP previous_scene_factory;
 static IMP previous_mtk_set_fps;
 static IMP previous_mtk_init_frame;
 static IMP previous_mtk_init_coder;
@@ -251,7 +253,11 @@ static void mulg_set_fps(CADisplayLink *self, SEL _cmd, NSInteger fps) {
 }
 @end
 
-static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
+/// Set while this thread is inside one of the system's own factories: if it uses another one, that
+/// inner call must not wrap Mulg's target again.
+static __thread int mulg_creating = 0;
+static id create_link(IMP factory, id cls, SEL _cmd, id target, SEL selector) {
+    if (mulg_creating) return ((DisplayLinkFactory)factory)(cls, _cmd, target, selector);
     MulgLinkCadence *cadence = nil;
     MulgUnrealPacerState *unrealPacer = nil;
     // Build 864: every link with a target goes through the proxy, which sends the selector with
@@ -279,7 +285,10 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
         target = proxy;
         selector = @selector(tick:);
     }
-    CADisplayLink *link = ((DisplayLinkFactory)previous_factory)(cls, _cmd, target, selector);
+    CADisplayLink *link = nil;
+    mulg_creating += 1;
+    @try { link = ((DisplayLinkFactory)factory)(cls, _cmd, target, selector); }
+    @finally { mulg_creating -= 1; }
     if (link != nil) {
         if (unrealPacer) objc_setAssociatedObject(link, &kUnrealPacerKey, unrealPacer, OBJC_ASSOCIATION_RETAIN);
         if (cadence) objc_setAssociatedObject(link, &kCadenceKey, cadence, OBJC_ASSOCIATION_RETAIN);
@@ -290,6 +299,18 @@ static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
         apply(link, YES);
     }
     return link;
+}
+
+static id mulg_display_link_factory(id cls, SEL _cmd, id target, SEL selector) {
+    return create_link(previous_factory, cls, _cmd, target, selector);
+}
+// The screen's and the window scene's links do not come from the class method above. Unity players
+// built for iOS 27 run the whole game on the window scene's link.
+static id mulg_screen_link_factory(id self, SEL _cmd, id target, SEL selector) {
+    return create_link(previous_screen_factory, self, _cmd, target, selector);
+}
+static id mulg_scene_link_factory(id self, SEL _cmd, id target, SEL selector) {
+    return create_link(previous_scene_factory, self, _cmd, target, selector);
 }
 
 // MARK: - MTKView
@@ -395,6 +416,18 @@ MulgDisplayHook mulg_display_install_frame_rate_hooks(MulgDisplayHook *attempted
         if (mulg_swizzle_checked_owned("display", object_getClass(link), @selector(displayLinkWithTarget:selector:),
                                (IMP)mulg_display_link_factory, &previous_factory, "@", @[@"@", @":"]) == MulgSwizzleResultReplaced) {
             installed |= MulgDisplayHookDisplayLinkCreation;
+        }
+        const struct { const char *name; IMP replacement, *previous; MulgDisplayHook hook; } owners[] = {
+            {"UIScreen", (IMP)mulg_screen_link_factory, &previous_screen_factory, MulgDisplayHookScreenDisplayLinkCreation},
+            {"UIWindowScene", (IMP)mulg_scene_link_factory, &previous_scene_factory, MulgDisplayHookSceneDisplayLinkCreation},
+        };
+        for (size_t i = 0; i < sizeof owners / sizeof *owners; i++) {
+            Class owner = objc_lookUpClass(owners[i].name);
+            // Older systems have no such method on the scene: nothing to hook, not a failure.
+            if (!owner || !class_getInstanceMethod(owner, @selector(displayLinkWithTarget:selector:))) continue;
+            *attempted |= owners[i].hook;
+            if (mulg_swizzle_checked_owned("display", owner, @selector(displayLinkWithTarget:selector:),
+                    owners[i].replacement, owners[i].previous, "@", @[@"@", @":"]) == MulgSwizzleResultReplaced) installed |= owners[i].hook;
         }
     }
 

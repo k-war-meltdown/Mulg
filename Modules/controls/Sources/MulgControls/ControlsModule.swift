@@ -285,8 +285,16 @@ public final class ControlsModule: GameModule {
         }
     }
 
+    /// Nothing about how a game is played is written unless the player turned a debugging option on.
+    /// Silver Palace's settings page reads the current view size from this file: without debugging,
+    /// that size is all it gets.
+    nonisolated static func writesReport(_ settings: GameSettings, game: String) -> Bool {
+        settings.mulg.diagnostics.recordsPlay || game == "com.elementagames.silverpalace.apple"
+    }
+
     private func writeCorePointerReport() {
-        guard let context, lastInputReport.map({ $0.duration(to: .now) >= .seconds(5) }) ?? true else { return }
+        guard let context, context.settings.mulg.diagnostics.recordsPlay,
+              lastInputReport.map({ $0.duration(to: .now) >= .seconds(5) }) ?? true else { return }
         lastInputReport = .now
         ReportWriter.shared.writeJSONObject([
             "processIdentifier": ProcessInfo.processInfo.processIdentifier,
@@ -944,9 +952,15 @@ public final class ControlsModule: GameModule {
     /// Small, throttled evidence for the actual game session. No key names, text, credentials
     /// or game data are recorded. This distinguishes routing/connection from HUD geometry.
     private func writeInputReport(_ router: InputRouter) {
-        // A snapshot for exported bug reports; nothing reads it live.
-        guard let context, lastInputReport.map({ $0.duration(to: .now) >= .seconds(5) }) ?? true else { return }
+        // A snapshot for exported bug reports.
+        guard let context, Self.writesReport(context.settings, game: context.bundleIdentifier),
+              lastInputReport.map({ $0.duration(to: .now) >= .seconds(5) }) ?? true else { return }
         lastInputReport = .now
+        guard context.settings.mulg.diagnostics.recordsPlay else {
+            ReportWriter.shared.writeJSONObject(["viewportMapping": viewportMappingReport],
+                to: context.paths.diagnosticsDirectory(for: context.bundleIdentifier).appendingPathComponent("controls.json"))
+            return
+        }
         let bounds = injector?.screenBounds ?? .zero
         var report: [String: Any] = ["timestamp": Date().timeIntervalSince1970,
             "profile": keymapFile?.deletingPathExtension().lastPathComponent ?? "",

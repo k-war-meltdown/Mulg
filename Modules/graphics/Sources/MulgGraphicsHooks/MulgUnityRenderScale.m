@@ -13,6 +13,7 @@
 
 #import "MulgGraphicsHooks.h"
 #include <dlfcn.h>
+#include "../../../engine/Sources/MulgEngineHooks/MulgUnitySymbols.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,7 +89,7 @@ static char camera_report[640], scale_values[512], buffer_values[64];
 
 static bool resolve_il2cpp(void) {
     if (il2cpp.resolved) return il2cpp.available;
-#define LOAD(field, name) il2cpp.field = dlsym(RTLD_DEFAULT, name)
+#define LOAD(field, name) il2cpp.field = mulg_unity_symbol(name)
     LOAD(domain_get, "il2cpp_domain_get");
     LOAD(thread_attach, "il2cpp_thread_attach");
     LOAD(assemblies, "il2cpp_domain_get_assemblies");

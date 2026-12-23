@@ -3612,10 +3612,39 @@ static void install_scene_trace(Class cls) {
 /// must not create a Metal device or queue while sibling SDKs are still initializing in dyld.
 /// Seed the concrete queue/buffer classes before returning that first drawable, covering queues
 /// and buffers the game created earlier as well as future factories. No drawable is acquired here.
+// MARK: - Purgeable requests the driver refuses
+
+// Unity marks every temporary image purgeable, thousands of times a second. The driver keeps that
+// state only for a resource with memory of its own. For the rest it answers "non-volatile" and
+// writes a line to the system log each time. Give that same answer without the log.
+static IMP previous_purgeable;
+static BOOL owns_memory(id<MTLResource> resource) {
+    if (resource.storageMode == MTLStorageModeMemoryless || resource.heap) return NO;
+    // Small resources share one allocation, so their size is not whole pages.
+    if (resource.allocatedSize % vm_page_size) return NO;
+    if (![resource respondsToSelector:@selector(parentTexture)]) return YES;
+    id<MTLTexture> texture = (id<MTLTexture>)resource;
+    return !texture.parentTexture && !texture.buffer;
+}
+static MTLPurgeableState mulg_set_purgeable(id<MTLResource> self, SEL _cmd, MTLPurgeableState state) {
+    if (!owns_memory(self)) return MTLPurgeableStateNonVolatile;
+    return ((MTLPurgeableState (*)(id, SEL, MTLPurgeableState))previous_purgeable)(self, _cmd, state);
+}
+static void install_purgeable_filter(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        __unsafe_unretained Class resource = objc_lookUpClass("IOGPUMetalResource");
+        // Another driver family has its own rules: leave it alone.
+        if (resource) hook(resource, @selector(setPurgeableState:), (IMP)mulg_set_purgeable, &previous_purgeable,
+                           @encode(MTLPurgeableState), @[@(@encode(MTLPurgeableState))]);
+    });
+}
+
 static void discover_presentation_device(id<MTLDevice> device) {
     if (!device) return;
     __unsafe_unretained Class cls = object_getClass(device);
     install_device(cls);
+    install_purgeable_filter();
     install_unity_reflection(cls);
     install_scene_trace(cls);
     static char seeded;

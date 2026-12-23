@@ -25,18 +25,17 @@ static Record first = {&recordClass, NULL, {1728, 1080}};
 static Record second = {&recordClass, NULL, {1440, 900}};
 static Records records = {NULL, NULL, NULL, 2, {&first, &second}};
 static Device device = {NULL, NULL, NULL, &records};
+static Device *deviceSlot = &device;
+static struct { uint8_t before[0xbf], initialized; } engineClass = {.initialized = 1};
+static void *classSlot = &engineClass;
 static Dynamic dynamic = {&dynamicClass, NULL, 0};
 static Settings settings = {&settingsClass, NULL, NULL, NULL, 0.6f, 2, 1, 0, &dynamic};
 static MulgForcedSize output = {2880, 1800}, screen = {2880, 1800};
-static float userScale = 1, dynamicScale = 1;
 static int quality = 1;
-static BOOL patched, rejectPublish, rejectRestore, failRetain;
-static void *roots[16];
-static void *ready = &initialized;
-static void *dynamicReady[2] = {&initialized, &initialized};
+static BOOL patched, rejectPublish, rejectRestore;
 static uint8_t engineOutputState[64];
 static MulgForcedSize queuedOutput;
-static unsigned int outputRequests, deviceGets, publications;
+static unsigned int outputRequests, publications;
 static void *fakeScreenVtable[3] = {NULL, NULL, &initialized};
 static void **fakeScreen = fakeScreenVtable;
 static BOOL screenManagerReady;
@@ -44,17 +43,13 @@ static void *screenManager(void) { return screenManagerReady ? &fakeScreen : NUL
 
 MulgForcedSize mulg_graphics_forced_target(void) { return output; }
 BOOL mulg_graphics_forced_resolution_enabled(void) { return YES; }
-static void *getDevice(void) { deviceGets++; return &device; }
 static void *getSettings(void) { return &settings; }
-static void *getClass(int32_t index) { return index == 0x4755 ? &recordClass : index == 0x9581 ? &settingsClass : index == 0x9587 ? &dynamicClass : NULL; }
 static int32_t getQuality(void) { return quality; }
 static int32_t getPlatform(void) { return 3; }
 static int32_t getWidth(void) { return screen.width; }
 static int32_t getHeight(void) { return screen.height; }
 static bool lowerResolution(void) { return false; }
 static bool hasPatch(int32_t method) { (void)method; return patched; }
-static float getUserScale(void) { return userScale; }
-static float getDynamicScale(void) { return dynamicScale; }
 static void publish(void) {
     publications++;
     Record *record = records.items[MAX(0, MIN(quality - 1, (int)records.count - 1))];
@@ -63,13 +58,6 @@ static void publish(void) {
     settings.scale = fminf(1, fmaxf(0.1f, fminf((float)record->size.width / screen.width,
                                               (float)record->size.height / screen.height)));
 }
-static uint32_t retain(void *value) {
-    if (failRetain) return 0;
-    for (uint32_t i = 1; i < 16; i++) if (!roots[i]) { roots[i] = value; return i; }
-    return 0;
-}
-static void *target(uint32_t handle) { assert(handle < 16); return roots[handle]; }
-static void release(uint32_t handle) { assert(handle && handle < 16 && roots[handle]); roots[handle] = NULL; }
 static void requestOutput(uint32_t width, uint32_t height) {
     queuedOutput = (MulgForcedSize){width, height}; outputRequests++;
 }
@@ -86,19 +74,19 @@ static void outputFrame(void) {
 }
 
 int main(void) { @autoreleasepool {
+    // No Unity player in this process.
     assert(mulg_mobile_preset_scene_probe() == MulgNativeSceneUnsupported);
     mobileResolved = mobileSupported = YES;
-    mobile.deviceSettings = getDevice; mobile.graphicsSettings = getSettings;
-    mobile.classFromDefinition = getClass; mobile.quality = getQuality; mobile.platform = getPlatform;
+    // What the search reads from an engine. ScenePublisherDiscovery.m covers the search.
+    scene = (ScenePublisher){.records = {.root = (uintptr_t)&deviceSlot, .offsets = {offsetof(Device, records)}, .hops = 1},
+        .count = offsetof(Records, count), .items = offsetof(Records, items), .recordWidth = offsetof(Record, size),
+        .scale = offsetof(Settings, scale), .classCount = 1, .publisherClasses = 1, .patches = {7}, .patchCount = 1,
+        .outputState = (uintptr_t)&engineOutputState, .naturalOffset = 8, .requestedOffset = 0x24, .managerMethod = 0x10};
+    scene.classes[0] = (SceneClassCheck){(uintptr_t)&classSlot, 0xbf};
+    scene.required[0] = scene.records; scene.requiredCount = 1;
+    mobile.settings = getSettings; mobile.quality = getQuality; mobile.platform = getPlatform;
     mobile.width = getWidth; mobile.height = getHeight; mobile.lowerResolution = lowerResolution;
-    mobile.hasPatch = hasPatch; mobile.userScale = getUserScale;
-    mobile.metalFX = lowerResolution;
-    mobile.dynamicWidth = mobile.dynamicHeight = getDynamicScale;
-    mobile.publish = publish; mobile.retain = retain; mobile.target = target; mobile.release = release;
-    mobile.metadata = mobile.classes = mobile.globals = (uintptr_t)&ready;
-    mobile.rendererClass = mobile.screenClass = (uintptr_t)&ready;
-    mobile.dynamicFunctions = (uintptr_t)&dynamicReady;
-    mobile.outputState = (uintptr_t)&engineOutputState;
+    mobile.hasPatch = hasPatch; mobile.publish = publish;
     mobile.requestOutput = requestOutput; mobile.renderingSize = renderingSize;
     mobile.screenManager = screenManager;
     // Both native sentinels must work, including the binary's -1/-1 initializer
@@ -128,10 +116,10 @@ int main(void) { @autoreleasepool {
     // Scale is deliberately stale until the scene adapter refreshes the game's own publisher.
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied && settings.scale == 1);
     // Steady 4K checks share adjacent engine reads and leave the accepted scene alone.
-    unsigned int reads = engineReads, gets = deviceGets, published = publications;
+    unsigned int reads = engineReads, published = publications;
     assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneApplied);
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied);
-    assert(engineReads - reads <= 21 && deviceGets - gets == 1);
+    assert(engineReads - reads <= 24);
     assert(outputRequests == 1 && publications == published);
     assert(first.size.width == 3840 && first.size.height == 2160 && settings.scale == 1);
     assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored);
@@ -179,12 +167,35 @@ int main(void) { @autoreleasepool {
     assert(mulg_mobile_preset_output_update(NO) == MulgNativeSceneWaiting);
     outputFrame();
     assert(mulg_mobile_preset_output_update(NO) == MulgNativeSceneRestored);
+    // A game asks for its own size again at each loading screen. That is not a fight over the size:
+    // the picked one comes back every time, however long the session lasts.
+    memset(&mobileOutput, 0, sizeof mobileOutput);
+    for (int loading = 0; loading < 12; loading++) {
+        assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneWaiting);
+        outputFrame();
+        for (int second = 0; second < 6; second++) assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneApplied);
+        memcpy(engineOutputState + 0x24, &raw, sizeof raw);
+    }
+    // Even after a real fight, the picked size is tried again later.
+    memset(&mobileOutput, 0, sizeof mobileOutput);
+    MulgNativeSceneState tried = MulgNativeSceneWaiting;
+    for (int i = 0; i < 40 && tried != MulgNativeSceneOverridden; i++) {
+        tried = mulg_mobile_preset_output_update(YES); outputFrame();
+        if (tried == MulgNativeSceneApplied) memcpy(engineOutputState + 0x24, &raw, sizeof raw);
+        else if (tried == MulgNativeSceneWaiting) { tried = mulg_mobile_preset_output_update(YES); memcpy(engineOutputState + 0x24, &raw, sizeof raw); }
+    }
+    assert(tried == MulgNativeSceneOverridden);
+    memcpy(engineOutputState + 0x24, &raw, sizeof raw);
     before = outputRequests;
-    uintptr_t stateAddress = mobile.outputState;
-    mobile.outputState = 1;
+    for (int i = 0; i < 20 && outputRequests == before; i++) mulg_mobile_preset_output_update(YES);
+    assert(outputRequests == before + 1);
+    memset(&mobileOutput, 0, sizeof mobileOutput);
+    before = outputRequests;
+    uint64_t stateAddress = scene.outputState;
+    scene.outputState = 1;
     assert(mulg_mobile_preset_output_update(YES) == MulgNativeSceneWaiting);
     assert(![mulg_mobile_preset_output_report()[@"stateReadable"] boolValue] && outputRequests == before);
-    mobile.outputState = stateAddress;
+    scene.outputState = stateAddress;
     memset(&mobileOutput, 0, sizeof mobileOutput);
     screen = (MulgForcedSize){2880, 1800};
     output = screen; publish();
@@ -213,18 +224,14 @@ int main(void) { @autoreleasepool {
     quality = 1; publish();
 
     // Never fight another scale request, an unknown layout, or a patched publisher.
-    dynamicScale = 0.8f;
-    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
-    dynamicScale = 1; dynamic.enabled = 1;
+    dynamic.enabled = 1;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
     dynamic.enabled = 0; settings.maximum = 0.9f;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
-    settings.maximum = 2; userScale = 2;
+    settings.maximum = 2; patched = YES;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
-    userScale = 1; patched = YES;
-    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
-    patched = NO; first.klass = &settingsClass;
-    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
+    patched = NO; first.klass = &settingsClass; // Not a list of one type.
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneWaiting);
     first.klass = &recordClass; output.width = 2816;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneWaiting);
     output.width = 2880;
@@ -232,14 +239,48 @@ int main(void) { @autoreleasepool {
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
     publish();
 
-    // A failed publication and a failed root allocation leave the preset unchanged.
+    // A failed publication leaves the preset unchanged.
     rejectPublish = YES;
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneFailed);
     assert(first.size.width == 1728 && settings.scale == 0.6f && !mobileOwned.record);
     assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored);
-    rejectPublish = NO; failRetain = YES;
-    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneFailed && first.size.width == 1728);
-    failRetain = NO;
+    rejectPublish = NO;
+
+    // One refused publication (a loading screen) must not lose the picked size for the session.
+    rejectPublish = YES;
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneFailed);
+    rejectPublish = NO;
+    MulgNativeSceneState again = MulgNativeSceneFailed;
+    for (int second = 0; second < 15 && again != MulgNativeSceneApplied; second++) again = mulg_mobile_preset_scene_update(YES);
+    assert(again == MulgNativeSceneApplied && first.size.width == 2880 && settings.scale == 1);
+    assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored && first.size.width == 1728);
+    // A scale from before a change the game did not publish is refreshed, then accepted.
+    settings.scale = 0.75f;
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneUnsupported);
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied && settings.scale == 1);
+    assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored && settings.scale == 0.6f);
+    // The game sets its own scale once in a while, far apart: never given up.
+    for (int loading = 0; loading < 8; loading++) {
+        for (int second = 0; second < 6; second++) assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied);
+        settings.scale = 0.6f;
+    }
+    assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored);
+
+    // The game replaced its presets: the old record is never written again.
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied && first.size.width == 2880);
+    Record replacement = {&recordClass, NULL, {1728, 1080}};
+    records.items[0] = &replacement; publish();
+    assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored && !mobileOwned.record);
+    assert(first.size.width == 2880 && replacement.size.width == 1728);
+    records.items[0] = &first; first.size = (MulgForcedSize){1728, 1080}; publish();
+
+    // The engine drops its objects: nothing in the game is called.
+    engineClass.initialized = 0;
+    unsigned int calls = publications;
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneWaiting && publications == calls);
+    engineClass.initialized = 1; deviceSlot = NULL;
+    assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneWaiting && publications == calls);
+    deviceSlot = &device;
 
     // Repeated game overrides relinquish the request instead of continually writing.
     assert(mulg_mobile_preset_scene_update(YES) == MulgNativeSceneApplied);
@@ -270,5 +311,4 @@ int main(void) { @autoreleasepool {
     first.size.width = 1920;
     assert(mulg_mobile_preset_scene_update(NO) == MulgNativeSceneRestored);
     assert(first.size.width == 1920 && first.size.height == 1080);
-    for (int i = 1; i < 16; i++) assert(!roots[i]);
 } }

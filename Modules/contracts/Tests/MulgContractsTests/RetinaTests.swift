@@ -15,14 +15,28 @@ struct RetinaTests {
         settings.windowWidth = 1440; settings.windowHeight = 900; settings.customScaler = 2
         #expect(settings.targetRenderHeight == 1800)
         settings.mulg.display.retina = false
-        // Every mode must use the current window size, including after a resize.
-        for mode in ResolutionMode.allCases {
+        // Modes that follow a screen or window use its current size, including after a resize.
+        for mode in [ResolutionMode.off, .auto, .custom, .resizable, .matchDevice, .display] {
             settings.resolution = mode.rawValue
             #expect(settings.targetRenderHeight == nil)
         }
         settings.resolution = ResolutionMode.display.rawValue
         settings.mulg.display.retina = true
         #expect(settings.targetRenderHeight == 1800)
+    }
+
+    /// Picking 4K means 4K. Retina is about screens and windows, not about a size the player named.
+    @Test(arguments: [(ResolutionMode.p1080, 1080), (.p1440, 1440), (.p2160, 2160), (.native4K, 2160), (.native5K, 2880)])
+    func namedPixelSizesIgnoreRetina(mode: ResolutionMode, height: Int) {
+        var settings = GameSettings()
+        settings.resolution = mode.rawValue
+        settings.windowWidth = 1920; settings.windowHeight = 1080
+        for retina in [true, false] {
+            settings.mulg.display.retina = retina
+            #expect(settings.targetRenderHeight == height)
+            if mode == .native4K { #expect(settings.fixedRenderSize?.width == 3840 && settings.fixedRenderSize?.height == 2160) }
+            if mode == .native5K { #expect(settings.fixedRenderSize?.width == 5120 && settings.fixedRenderSize?.height == 2880) }
+        }
     }
 
     @Test func retinaTogglePersistsWithoutChangingOtherSettings() throws {

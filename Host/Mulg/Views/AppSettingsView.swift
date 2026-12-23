@@ -654,7 +654,7 @@ struct GraphicsView: View {
                 }.disabled(renderScaleLocked)
                 .help("Pixels per logical point for modes that allow a custom scale. A 2.0 scale draws two pixels per point on each axis. The game may independently limit its internal 3D rendering resolution.")
                 RetinaToggle(bundleIdentifier: settings.settings.bundleIdentifier, retina: $retina)
-                Text("Retina uses the selected display's pixel density. Turn it off to render at one pixel per point. Restart the game after changing it.")
+                Text("For resolutions that follow your display, device or window. Turn it off to render those at one pixel per point. 1080p, 1440p, 2160p, 4K and 5K always render at that size. Restart the game after changing it.")
                     .font(.caption).foregroundStyle(.secondary)
                 if showResolutionWarning {
                     Label("High render load may reduce performance.", systemImage: "exclamationmark.triangle")

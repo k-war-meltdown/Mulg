@@ -70,6 +70,8 @@ typedef NS_OPTIONS(uint32_t, MulgDisplayHook) {
     MulgDisplayHookDisplayLinkRate = 1u << 13,
     MulgDisplayHookDisplayLinkCreation = 1u << 14,
     MulgDisplayHookMetalKitViewRate = 1u << 15,
+    MulgDisplayHookScreenDisplayLinkCreation = 1u << 16,
+    MulgDisplayHookSceneDisplayLinkCreation = 1u << 17,
 };
 
 /// Sets the configuration the hooks read. Safe to call again at any time.

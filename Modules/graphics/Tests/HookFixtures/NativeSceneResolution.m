@@ -3,10 +3,15 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 
+#include <mach-o/dyld.h>
 static void *fake_symbol(void *scope, const char *name);
+static uint32_t loadedImages = 1, lookups;
+static uint32_t fake_images(void) { return loadedImages; }
 #define dlsym fake_symbol
+#define _dyld_image_count fake_images
 #include "MulgNativeSceneResolution.m"
 #undef dlsym
+#undef _dyld_image_count
 
 typedef struct { float scale; int32_t main, extra, high, medium, low; float hdr, lighting, reflection, bloom; } Pipeline;
 static Pipeline first = {0.65f}, second = {0.8f};
@@ -152,6 +157,7 @@ static uint32_t retain(void *value, bool pin) {
 static void *target(uint32_t handle) { assert(handle < 8); return handles[handle]; }
 static void release(uint32_t handle) { assert(handle > 0 && handle < 8 && handles[handle]); handles[handle] = NULL; }
 static void *fake_symbol(void *scope, const char *name) {
+    lookups++;
     if (!exportsReady) return NULL;
 #define MAP(symbol, function) if (!strcmp(name, symbol)) return (void *)function
     MAP("il2cpp_class_from_type", type_class);
@@ -204,8 +210,13 @@ int main(void) { @autoreleasepool {
     assert(width == 0.55f && height == 0.7f && tier == 1);
     assert(!mulg_native_scene_needs_pass_evidence());
     tier = 0;
+    // A player without exports: once a second is far too often to search every loaded image.
+    uint32_t searched = lookups;
+    for (int second = 0; second < 60; second++) { mulg_native_scene_probe(); mulg_native_scene_effects_only(YES); }
+    assert(lookups - searched <= 2);
+    mulg_native_scene_effects_only(NO);
     mulg_native_scene_effect_target(0, 0);
-    exportsReady = YES;
+    exportsReady = YES; loadedImages++; // UnityFramework was loaded.
     assert(mulg_native_scene_probe() == MulgNativeSceneWaiting && writes == 0);
     domainReady = YES; invalidParameter = YES;
     assert(mulg_native_scene_update(YES) == MulgNativeSceneUnsupported && writes == 0);

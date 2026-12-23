@@ -3,47 +3,57 @@
 // retain ownership of scene, depth, lighting, post-processing and projection resources.
 #import "MulgNativeSceneResolution.h"
 #import "MulgGraphicsHooks.h"
+#include <dlfcn.h>
+#include <os/log.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <math.h>
+#include <objc/runtime.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/param.h>
+#include "MulgScenePublisherDiscovery.h"
 
+// Bound to the installed game by MulgScenePublisherDiscovery.h. No game version is listed here.
+static ScenePublisher scene;
 static struct {
-    void *(*deviceSettings)(void);
-    void *(*graphicsSettings)(void);
-    void *(*classFromDefinition)(int32_t);
+    void *(*settings)(void);
     int32_t (*quality)(void), (*platform)(void), (*width)(void), (*height)(void);
-    bool (*lowerResolution)(void), (*hasPatch)(int32_t), (*metalFX)(void);
-    float (*userScale)(void), (*dynamicWidth)(void), (*dynamicHeight)(void);
+    bool (*lowerResolution)(void), (*hasPatch)(int32_t);
     void (*publish)(void);
     void (*requestOutput)(uint32_t, uint32_t);
     void (*renderingSize)(int32_t *, int32_t *);
     void *(*screenManager)(void);
-    uint32_t (*retain)(void *);
-    void *(*target)(uint32_t);
-    void (*release)(uint32_t);
-    uintptr_t metadata, classes, globals, dynamicFunctions, rendererClass, screenClass, outputState;
+    uintptr_t slide;
 } mobile;
 static struct {
-    BOOL owned, restoring, yielded, sceneSynchronized, acknowledged, stateReadable;
+    BOOL owned, restoring, yielded, acknowledged, stateReadable;
     MulgForcedSize original, applied, observed, resolved, natural;
     unsigned int requests, restorations, conflicts, waiting;
+    /// Checks (one a second) the accepted size has held, and checks left before trying again.
+    unsigned int steady, pause, pauses;
     MulgNativeSceneState state;
 } mobileOutput;
 static NSString *mobileOutputReason = @"Not requested";
+// The engine keeps both objects reachable. Each use looks the record up again through the
+// engine's own list, so a record the game dropped is never touched.
 static struct {
-    uint32_t record, settings;
+    void *record, *settings;
     MulgForcedSize original, replacement;
     float originalScale;
 } mobileOwned;
+typedef enum { SearchNotStarted, SearchRunning, SearchFinished } SearchState;
+static _Atomic(int) searchState;
+static SceneSearchResult searchResult;
 static BOOL mobileResolved, mobileSupported, mobileYielded, mobileFailed;
+static MulgForcedSize mobileSynchronized;
 static unsigned int mobileApplications, mobileRestorations;
-static unsigned int mobileConflicts;
+static unsigned int mobileConflicts, mobileSteady, mobileRetry;
 static float mobileObservedScale;
 static MulgForcedSize mobileObservedScreen;
 static NSString *mobileReason = @"Not requested";
@@ -58,6 +68,13 @@ static BOOL mobile_read(const void *source, void *destination, size_t size) {
 static void *mobile_reference(const void *object, size_t offset) {
     void *value = NULL;
     if (object) mobile_read((const uint8_t *)object + offset, &value, sizeof value);
+    return value;
+}
+/// Follows a chain the publisher itself loads. NULL while any link is missing.
+static void *mobile_follow(const ScenePath *path) {
+    void *value = path->fromCall ? ((void *(*)(void))(mobile.slide + (uintptr_t)path->root))()
+                                 : mobile_reference((void *)(mobile.slide + (uintptr_t)path->root), 0);
+    for (unsigned i = 0; value && i < path->hops; i++) value = mobile_reference(value, (size_t)path->offsets[i]);
     return value;
 }
 static BOOL mobile_equal(MulgForcedSize a, MulgForcedSize b) {
@@ -80,97 +97,110 @@ static BOOL mobile_close(float a, float b) {
     return isfinite(a) && isfinite(b) && fabsf(a - b) < 0.0001f;
 }
 static BOOL mobile_record(void *record, MulgForcedSize *size) {
-    struct { void *klass; uint8_t reserved[8]; MulgForcedSize size; } snapshot;
-    if (!mobile_read(record, &snapshot, sizeof snapshot) ||
-        snapshot.klass != mobile.classFromDefinition(0x4755) || !mobile_valid(snapshot.size)) return NO;
-    *size = snapshot.size;
+    MulgForcedSize value;
+    if (!record || !mobile_read((uint8_t *)record + scene.recordWidth, &value, sizeof value) || !mobile_valid(value)) return NO;
+    *size = value;
     return YES;
 }
 static BOOL mobile_scale(void *settings, float *value) {
-    // The verified arm64 ABI places the class and scale at offsets 0x0 and 0x20.
-    struct MobileScaleSnapshot { void *klass; uint8_t reserved[0x18]; float scale; } snapshot;
-    if (!mobile_read(settings, &snapshot, offsetof(struct MobileScaleSnapshot, scale) + sizeof snapshot.scale) ||
-        snapshot.klass != mobile.classFromDefinition(0x9581)) return NO;
-    *value = snapshot.scale;
-    return isfinite(*value) && *value >= 0.1f && *value <= 2.0f;
+    return settings && mobile_read((uint8_t *)settings + scene.scale, value, sizeof *value) &&
+        isfinite(*value) && *value >= 0.1f && *value <= 2.0f;
 }
+
+#if defined(__arm64__)
+/// The image that holds Unity's own view class, once. Players that export IL2CPP's API are
+/// served by the typed scene-scale adapter instead.
+static void mobile_start_search(void) {
+    Class view = objc_lookUpClass("UnityView");
+    if (!view) view = objc_lookUpClass("UnityAppController");
+    Dl_info info;
+    if (!view || !dladdr((__bridge const void *)view, &info) || !info.dli_fbase) return;
+    const struct mach_header_64 *header = info.dli_fbase;
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64) return;
+    SceneImage image = {0};
+    BOOL mapped = NO;
+    const struct linkedit_data_command *table = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    const struct load_command *command = (const void *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++, command = (const void *)((const char *)command + command->cmdsize)) {
+        if (command->cmd == LC_FUNCTION_STARTS) table = (const void *)command;
+        if (command->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *segment = (const void *)command;
+        if (!strncmp(segment->segname, "__LINKEDIT", sizeof segment->segname)) linkedit = segment;
+        if (strncmp(segment->segname, "__TEXT", sizeof segment->segname)) continue;
+        image.slide = (uintptr_t)header - (uintptr_t)segment->vmaddr;
+        image.base = segment->vmaddr;
+        mapped = YES;
+        const struct section_64 *section = (const void *)(segment + 1);
+        for (uint32_t j = 0; j < segment->nsects; j++) {
+            if (!strncmp(section[j].sectname, "__text", sizeof section[j].sectname)) {
+                image.text = section[j].addr; image.textSize = section[j].size;
+            } else if (!strncmp(section[j].sectname, "__cstring", sizeof section[j].sectname)) {
+                image.strings = section[j].addr; image.stringsSize = section[j].size;
+            }
+        }
+    }
+    BOOL searchable = mapped && image.textSize && image.stringsSize && table && linkedit &&
+        table->dataoff >= linkedit->fileoff && table->dataoff - linkedit->fileoff + table->datasize <= linkedit->filesize &&
+        !dlsym(RTLD_DEFAULT, "il2cpp_resolve_icall");
+    // Nothing to search: other Unity games keep their own path without a pause.
+    if (!searchable) { atomic_store(&searchState, SearchFinished); return; }
+    atomic_store(&searchState, SearchRunning);
+    const uint8_t *starts = (const uint8_t *)(image.slide + (uintptr_t)(linkedit->vmaddr + table->dataoff - linkedit->fileoff));
+    size_t size = table->datasize;
+    // Reads the whole code section once. Keep that off the main thread.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        searchResult = scene_search(image, starts, size, &scene);
+        mobile.slide = image.slide;
+        atomic_store_explicit(&searchState, SearchFinished, memory_order_release);
+    });
+}
+#else
+static void mobile_start_search(void) {}
+#endif
 
 static BOOL mobile_resolve(void) {
     if (mobileResolved) return mobileSupported;
-    // A framework can load after the first probe, so do not cache a missing image.
-    static const uint8_t uuid[16] = {
-        0xa5, 0x86, 0xe7, 0xd6, 0xde, 0x70, 0x38, 0x24,
-        0x90, 0x3e, 0x93, 0x6f, 0xfe, 0x2a, 0x79, 0x22
-    }; // Installed Star Rail UnityFramework. Addresses are unslid image offsets.
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const struct mach_header_64 *header = (const void *)_dyld_get_image_header(i);
-        if (!header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 ||
-            header->filetype != MH_DYLIB || header->sizeofcmds > 1024 * 1024) continue;
-        BOOL match = NO;
-        uintptr_t textStart = 0, textEnd = 0;
-        const uint8_t *cursor = (const void *)(header + 1), *end = cursor + header->sizeofcmds;
-        for (uint32_t n = 0; n < header->ncmds; n++) {
-            if (cursor + sizeof(struct load_command) > end) break;
-            const struct load_command *command = (const void *)cursor;
-            if (command->cmdsize < sizeof *command || cursor + command->cmdsize > end) break;
-            if (command->cmd == LC_UUID && command->cmdsize >= sizeof(struct uuid_command))
-                match = memcmp(((const struct uuid_command *)command)->uuid, uuid, sizeof uuid) == 0;
-            if (command->cmd == LC_SEGMENT_64 && command->cmdsize >= sizeof(struct segment_command_64)) {
-                const struct segment_command_64 *segment = (const void *)command;
-                if (!strncmp(segment->segname, "__TEXT", 16)) {
-                    textStart = segment->vmaddr; textEnd = textStart + segment->vmsize;
-                }
-            }
-            cursor += command->cmdsize;
-        }
-        if (!match) continue;
-        mobileResolved = YES;
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-#define MOBILE_BIND(field, offset, first, second) do { \
-    if ((offset) < textStart || (offset) + 8 > textEnd) return NO; \
-    const uint32_t *entry = (const void *)(slide + (offset)); \
-    if (entry[0] != (first) || entry[1] != (second)) return NO; \
-    mobile.field = (void *)entry; \
-} while (0)
-        MOBILE_BIND(deviceSettings, 0x21311cc, 0x900a2928, 0x91260108);
-        MOBILE_BIND(graphicsSettings, 0xd619624, 0xa9be4ff4, 0xa9017bfd);
-        MOBILE_BIND(classFromDefinition, 0xf307c00, 0xa9ba6ffc, 0xa90167fa);
-        MOBILE_BIND(quality, 0x21306e4, 0xa9bf7bfd, 0x910003fd);
-        MOBILE_BIND(platform, 0x2130cfc, 0xa9bf7bfd, 0x910003fd);
-        MOBILE_BIND(width, 0x22da030, 0xa9be4ff4, 0xa9017bfd);
-        MOBILE_BIND(height, 0x22da0f4, 0xa9be4ff4, 0xa9017bfd);
-        MOBILE_BIND(lowerResolution, 0x21351fc, 0xd10103ff, 0xa90157f6);
-        MOBILE_BIND(hasPatch, 0x7656d4c, 0xd00779c8, 0x910fa108);
-        MOBILE_BIND(userScale, 0x2130624, 0xa9bf7bfd, 0x910003fd);
-        MOBILE_BIND(metalFX, 0x2130a44, 0xa9bf7bfd, 0x910003fd);
-        MOBILE_BIND(dynamicWidth, 0xf13979c, 0xd003a888, 0x913c6108);
-        MOBILE_BIND(dynamicHeight, 0xf1397ac, 0xd003a888, 0x913c6108);
-        MOBILE_BIND(publish, 0x2134ff0, 0x6dbb23e9, 0xa9015ff8);
-        MOBILE_BIND(requestOutput, 0x10ba2864, 0xd100c3ff, 0xa9014ff4);
-        MOBILE_BIND(renderingSize, 0x10ba28cc, 0x9002b268, 0x9108c108);
-        MOBILE_BIND(screenManager, 0x1037b568, 0x90030a88, 0xf9401100);
-        MOBILE_BIND(retain, 0xcf53a7c, 0x52800001, 0x52800042);
-        MOBILE_BIND(target, 0xf2db184, 0x17ffb93d, 0x17ffb99d);
-        MOBILE_BIND(release, 0xf2db110, 0x17ffb988, 0xa9be4ff4);
+    // A framework can load after the first probe, so a missing class is asked for again.
+    if (atomic_load_explicit(&searchState, memory_order_acquire) == SearchNotStarted) mobile_start_search();
+    if (atomic_load_explicit(&searchState, memory_order_acquire) != SearchFinished) return NO;
+    mobileResolved = YES;
+    if (searchResult != SceneSearchFound) return NO;
+#define MOBILE_BIND(field, address) mobile.field = (__typeof__(mobile.field))(mobile.slide + (uintptr_t)(address))
+    MOBILE_BIND(settings, scene.settings);
+    MOBILE_BIND(quality, scene.quality);
+    MOBILE_BIND(platform, scene.platform);
+    MOBILE_BIND(width, scene.width);
+    MOBILE_BIND(height, scene.height);
+    if (scene.lower) MOBILE_BIND(lowerResolution, scene.lower);
+    if (scene.hasPatch) MOBILE_BIND(hasPatch, scene.hasPatch);
+    MOBILE_BIND(publish, scene.publish);
+    MOBILE_BIND(requestOutput, scene.requestOutput);
+    MOBILE_BIND(renderingSize, scene.renderingSize);
+    MOBILE_BIND(screenManager, scene.screenManager);
 #undef MOBILE_BIND
-        mobile.metadata = slide + 0x162b5490;
-        mobile.classes = slide + 0x162b54a8;
-        mobile.globals = slide + 0x16655980;
-        mobile.dynamicFunctions = slide + 0x16650a60;
-        mobile.rendererClass = slide + 0x1666f928;
-        mobile.screenClass = slide + 0x1666f798;
-        mobile.outputState = slide + 0x161ee230;
-        return mobileSupported = YES;
-    }
+    return mobileSupported = YES;
+}
+static BOOL mobile_searching(void) {
+    return !mobileResolved && atomic_load(&searchState) != SearchNotStarted;
+}
+static BOOL mobile_patched(void) {
+    if (mobile.hasPatch) for (unsigned i = 0; i < scene.patchCount; i++) if (mobile.hasPatch(scene.patches[i])) return YES;
     return NO;
 }
 
 typedef struct { void *record, *settings; MulgForcedSize size, screen; float scale; } MobileCandidate;
 
+/// The game's own functions may run only after it created the objects they use.
 static BOOL mobile_metadata_ready(void) {
-    return mobile_reference((void *)mobile.metadata, 0) && mobile_reference((void *)mobile.classes, 0) &&
-        mobile_reference((void *)mobile.globals, 0) && mobile_reference((void *)mobile.rendererClass, 0) &&
-        mobile_reference((void *)mobile.screenClass, 0);
+    for (unsigned i = 0; i < scene.classCount; i++) {
+        uint8_t *klass = mobile_reference((void *)(mobile.slide + (uintptr_t)scene.classes[i].slot), 0);
+        uint8_t initialized = 0;
+        if (!klass || !mobile_read(klass + scene.classes[i].flag, &initialized, 1) ||
+            (i < scene.publisherClasses && !initialized)) return NO;
+    }
+    for (unsigned i = 0; i < scene.requiredCount; i++) if (!mobile_follow(&scene.required[i])) return NO;
+    return YES;
 }
 
 BOOL mulg_mobile_preset_output_owns_values(void) {
@@ -182,26 +212,24 @@ static MulgNativeSceneState mobile_output_result(MulgNativeSceneState state, NSS
 }
 
 MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
-    if (!mobile_resolve()) return mulg_post_process_output_update(enabled);
+    if (!mobile_resolve()) {
+        MulgNativeSceneState other = mulg_post_process_output_update(enabled);
+        // Hold the generic request for the moment the search takes: two owners would conflict.
+        return enabled && other == MulgNativeSceneUnsupported && mobile_searching() ? MulgNativeSceneWaiting : other;
+    }
     if (!enabled && !mobileOutput.owned) {
         mobileOutput.yielded = NO; mobileOutput.conflicts = 0;
         return mobile_output_result(MulgNativeSceneRestored, @"No native output request is owned");
     }
     if (!mobile_metadata_ready()) return mobile_output_result(MulgNativeSceneWaiting, @"Waiting for the initialized Unity player");
     void *manager = mobile.screenManager();
-    if (!manager || !mobile_reference(mobile_reference(manager, 0), 0x10))
+    if (!manager || !mobile_reference(mobile_reference(manager, 0), scene.managerMethod))
         return mobile_output_result(MulgNativeSceneWaiting, @"Waiting for Unity's screen manager");
-    // Read the natural and explicit sizes in one checked read on steady polls.
-    struct { MulgForcedSize natural; uint8_t reserved[0x14]; MulgForcedSize current; } sizes = {0};
-    mobileOutput.stateReadable = mobile_read((void *)(mobile.outputState + 8), &sizes, sizeof sizes);
-    if (!mobileOutput.stateReadable) {
-        // Keep individual diagnostic values if only one field can be read.
-        memset(&sizes, 0, sizeof sizes);
-        BOOL naturalRead = mobile_read((void *)(mobile.outputState + 8), &sizes.natural, sizeof sizes.natural);
-        BOOL currentRead = mobile_read((void *)(mobile.outputState + 0x24), &sizes.current, sizeof sizes.current);
-        mobileOutput.stateReadable = naturalRead && currentRead;
-    }
-    MulgForcedSize natural = sizes.natural, current = sizes.current;
+    const uint8_t *state = (const uint8_t *)(mobile.slide + (uintptr_t)scene.outputState);
+    MulgForcedSize natural = {0}, current = {0};
+    BOOL naturalRead = mobile_read(state + scene.naturalOffset, &natural, sizeof natural);
+    BOOL currentRead = mobile_read(state + scene.requestedOffset, &current, sizeof current);
+    mobileOutput.stateReadable = naturalRead && currentRead;
     mobileOutput.natural = natural;
     mobileOutput.observed = current;
     if (!mobileOutput.stateReadable)
@@ -227,6 +255,7 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
             MulgForcedSize restore = mobile_native_request(mobileOutput.original)
                 ? (MulgForcedSize){0, 0} : mobileOutput.original;
             mobile.requestOutput(restore.width, restore.height);
+            mobileSynchronized = (MulgForcedSize){0, 0};
             mobileOutput.restoring = YES; mobileOutput.waiting = 0; mobileOutput.restorations++;
             return mobile_output_result(MulgNativeSceneWaiting, @"Unity was asked to restore its original rendering request");
         }
@@ -234,8 +263,8 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
             // Recompute the original scene policy for the restored surface, rather than
             // retaining the previous output's scale while waiting for a game UI event.
             float scale;
-            if (!mulg_mobile_preset_scene_owns_values() && !mobile.hasPatch(0x9b471) &&
-                mobile_scale(mobile.graphicsSettings(), &scale)) mobile.publish();
+            if (!mulg_mobile_preset_scene_owns_values() && !mobile_patched() &&
+                mobile_scale(mobile.settings(), &scale)) mobile.publish();
             mobileOutput.owned = NO; mobileOutput.restoring = NO;
             return mobile_output_result(MulgNativeSceneRestored, @"Unity restored its original rendering request");
         }
@@ -244,12 +273,19 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
     }
     MulgForcedSize wanted = mulg_graphics_forced_target();
     if (!mobile_valid(wanted)) return mobile_output_result(MulgNativeSceneWaiting, @"Waiting for the selected output dimensions");
-    if (mobileOutput.yielded && mobile_equal(wanted, mobileOutput.applied))
-        return mobile_output_result(MulgNativeSceneOverridden, @"The game repeatedly replaced the native output request");
+    if (mobileOutput.yielded && mobile_equal(wanted, mobileOutput.applied)) {
+        if (mobileOutput.pause && --mobileOutput.pause)
+            return mobile_output_result(MulgNativeSceneOverridden, @"The game repeatedly replaced the native output request");
+        // The fight may have been one loading screen. One more try; a loss pauses twice as long.
+        mobileOutput.yielded = NO; mobileOutput.conflicts = 2;
+    }
     if (!mobile_equal(wanted, mobileOutput.applied)) { mobileOutput.yielded = NO; mobileOutput.conflicts = 0; }
     if (mobileOutput.owned && !mobileOutput.restoring && mobile_equal(wanted, mobileOutput.applied)) {
         if (mobile_equal(current, wanted)) {
             mobileOutput.acknowledged = YES;
+            // Games ask for their own size again on loading screens, minutes apart. Only quick,
+            // repeated replacements are a fight.
+            if (++mobileOutput.steady >= 5) { mobileOutput.conflicts = 0; mobileOutput.pauses = 0; }
             return mobile_output_result(MulgNativeSceneApplied, @"Unity accepted the selected rendering dimensions");
         }
         if (!mobileOutput.acknowledged && mobile_same_request(current, mobileOutput.original))
@@ -257,8 +293,11 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
                                         @"Waiting for Unity to acknowledge the selected rendering dimensions");
         // A game-owned request changed. Bound retries instead of creating an endless resize loop.
         mobileOutput.owned = NO;
+        mobileOutput.steady = 0;
         if (++mobileOutput.conflicts >= 3) {
             mobileOutput.yielded = YES;
+            mobileOutput.pause = 10u << MIN(mobileOutput.pauses, 4u);
+            mobileOutput.pauses++;
             return mobile_output_result(MulgNativeSceneOverridden, @"The game's newer output request was preserved");
         }
     }
@@ -269,9 +308,10 @@ MulgNativeSceneState mulg_mobile_preset_output_update(BOOL enabled) {
     if (!mobileOutput.owned) mobileOutput.original = current;
     // Changing 4K to 5K retains the original snapshot, including native -1/-1 or 0/0.
     mobileOutput.owned = YES; mobileOutput.restoring = NO;
-    mobileOutput.sceneSynchronized = NO; mobileOutput.acknowledged = NO;
+    mobileOutput.acknowledged = NO; mobileOutput.steady = 0;
     mobileOutput.applied = wanted; mobileOutput.waiting = 0;
     mobile.requestOutput(wanted.width, wanted.height); mobileOutput.requests++;
+    mobileSynchronized = (MulgForcedSize){0, 0}; // The same size again is still a new surface.
     return mobile_output_result(MulgNativeSceneWaiting, @"Unity was asked to render at the selected dimensions");
 }
 
@@ -288,31 +328,46 @@ NSDictionary *mulg_mobile_preset_output_report(void) {
         @"resolvedWidth": @(mobileOutput.resolved.width), @"resolvedHeight": @(mobileOutput.resolved.height)};
 }
 
-static void *mobile_selected_record(void *device, int32_t platform) {
-    void *array = mobile_reference(device, 0x18);
+/// The engine's list of quality records, read again on every use. 0 when it is not usable.
+static uint32_t mobile_records(void **records) {
+    void *array = mobile_follow(&scene.records);
     uint32_t count = 0;
-    if (!array || !mobile_read((uint8_t *)array + 0x18, &count, sizeof count) || !count || count > 32) return NULL;
+    if (!array || !mobile_read((uint8_t *)array + scene.count, &count, sizeof count) || !count || count > 32 ||
+        !mobile_read((uint8_t *)array + scene.items, records, count * sizeof *records)) return 0;
+    return count;
+}
+static void *mobile_selected_record(int32_t platform) {
+    void *records[32];
+    uint32_t count = mobile_records(records);
+    if (!count) return NULL;
     int32_t index = MAX(0, MIN(mobile.quality() - 1, (int32_t)count - 1));
-    if (platform == 3 && index == 4 && mobile.lowerResolution()) index = 3;
-    return mobile_reference(array, 0x20 + (size_t)index * sizeof(void *));
+    if (platform == 3 && index == 4 && mobile.lowerResolution && mobile.lowerResolution()) index = 3;
+    // One list holds one type.
+    void *type = mobile_reference(records[index], 0);
+    for (uint32_t i = 0; i < count; i++) if (!type || mobile_reference(records[i], 0) != type) return NULL;
+    return records[index];
+}
+static BOOL mobile_reachable(void *record) {
+    void *records[32];
+    uint32_t count = mobile_records(records);
+    for (uint32_t i = 0; i < count; i++) if (records[i] == record) return YES;
+    return NO;
 }
 
 static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
     memset(candidate, 0, sizeof *candidate);
     if (!mobile_resolve()) {
-        mobileReason = @"No verified mobile scene-preset publisher for this engine build";
-        return MulgNativeSceneUnsupported;
+        BOOL searching = mobile_searching();
+        mobileReason = searching ? @"Searching the installed engine for its scene-scale publisher" :
+            @"This engine has no scene-scale publisher of the known kind";
+        return searching ? MulgNativeSceneWaiting : MulgNativeSceneUnsupported;
     }
-    void *dynamicFunctions[2];
-    if (!mobile_metadata_ready() || !mobile_read((void *)mobile.dynamicFunctions, dynamicFunctions, sizeof dynamicFunctions) ||
-        !dynamicFunctions[0] || !dynamicFunctions[1]) {
+    if (!mobile_metadata_ready()) {
         mobileReason = @"Waiting for engine metadata and graphics settings";
         return MulgNativeSceneWaiting;
     }
     // Patches can replace the publisher, quality selection, platform, dimensions or scale.
-    static const int32_t methods[] = {0x9b471, 0x9b475, 0x9b492, 0x9b448, 0x9b490,
-                                      0x88bcb, 0x88bcc, 0x88bca, 0x9b4a6};
-    for (size_t i = 0; i < sizeof methods / sizeof *methods; i++) if (mobile.hasPatch(methods[i])) {
+    if (mobile_patched()) {
         mobileReason = @"The game has replaced part of the verified resolution calculation";
         return MulgNativeSceneUnsupported;
     }
@@ -321,13 +376,12 @@ static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
         mobileReason = @"The active renderer does not use the mobile scene-preset publisher";
         return MulgNativeSceneUnsupported;
     }
-    void *device = mobile.deviceSettings();
-    candidate->settings = mobile.graphicsSettings();
-    if (!device || !candidate->settings) {
+    candidate->settings = mobile.settings();
+    if (!candidate->settings) {
         mobileReason = @"Waiting for the active custom renderer";
         return MulgNativeSceneWaiting;
     }
-    candidate->record = mobile_selected_record(device, platform);
+    candidate->record = mobile_selected_record(platform);
     if (!candidate->record) {
         mobileReason = @"The device scene-resolution presets are unavailable";
         return MulgNativeSceneWaiting;
@@ -346,55 +400,50 @@ static MulgNativeSceneState mobile_candidate(MobileCandidate *candidate) {
         mobileReason = @"Waiting for the selected output dimensions to reach the engine screen adapter";
         return MulgNativeSceneWaiting;
     }
-    if (mobile.metalFX() || !mobile_close(mobile.userScale(), 1) || !mobile_close(mobile.dynamicWidth(), 1) ||
-        !mobile_close(mobile.dynamicHeight(), 1)) {
-        mobileReason = @"Another game-owned render-scale or dynamic-resolution request is active";
+    // The renderer's own limits follow the scale: a maximum, then the dynamic-resolution settings.
+    // Never disable those behind the user's back. A layout that moved is left out, not guessed.
+    float maximum = 0;
+    if (mobile_read((uint8_t *)candidate->settings + scene.scale + 4, &maximum, sizeof maximum) &&
+        isfinite(maximum) && maximum > 0.05f && maximum < 1) {
+        mobileReason = @"The custom renderer has an active scene-resolution limit";
         return MulgNativeSceneUnsupported;
     }
-    // The custom pipeline also has its own dynamic-resolution controller, independent
-    // of Unity's ScalableBufferManager. Never disable that feature behind the user's back.
-    // The limit is at 0x24 and the aligned dynamic-settings reference is at 0x30.
-    struct { uint8_t reservedScale[4]; float maximum; uint8_t reserved[8]; void *dynamic; } limits;
-    struct MobileDynamicSnapshot { void *klass; uint8_t reserved[8]; uint8_t enabled; } dynamic;
-    if (!mobile_read((uint8_t *)candidate->settings + 0x20, &limits, sizeof limits) ||
-        !mobile_read(limits.dynamic, &dynamic, offsetof(struct MobileDynamicSnapshot, enabled) + sizeof dynamic.enabled) ||
-        dynamic.klass != mobile.classFromDefinition(0x9587) || dynamic.enabled ||
-        !isfinite(limits.maximum) || limits.maximum < 1) {
-        mobileReason = @"The custom renderer has an active or unverified scene-resolution limit";
+    uint8_t dynamic = 0;
+    void *settings = mobile_reference(candidate->settings, scene.scale + 0x10);
+    if (settings && mobile_read((uint8_t *)settings + 0x10, &dynamic, 1) && dynamic == 1) {
+        mobileReason = @"The game's own dynamic resolution is active";
         return MulgNativeSceneUnsupported;
     }
-    mobileReason = @"Verified mobile scene-preset publisher available";
+    mobileReason = @"The engine's scene-scale publisher is available";
     return MulgNativeSceneReady;
 }
 
 BOOL mulg_mobile_preset_scene_owns_values(void) { return mobileOwned.record != 0; }
 
-static void mobile_release(void) {
-    if (mobileOwned.record) mobile.release(mobileOwned.record);
-    if (mobileOwned.settings) mobile.release(mobileOwned.settings);
-    memset(&mobileOwned, 0, sizeof mobileOwned);
-}
+static void mobile_release(void) { memset(&mobileOwned, 0, sizeof mobileOwned); }
 
 static BOOL mobile_restore(void) {
     if (!mobileOwned.record) return YES;
     if (!mobile_metadata_ready()) return NO;
-    void *record = mobile.target(mobileOwned.record);
+    void *record = mobileOwned.record;
     MulgForcedSize current;
+    // The game replaced its list: the old record is gone, and so is the request.
+    if (!mobile_reachable(record)) { mobileRestorations++; mobile_release(); return YES; }
     if (!mobile_record(record, &current)) return NO;
     // Restore each still-owned scalar; do not overwrite a game change to the other side.
     if (current.width == mobileOwned.replacement.width)
-        memcpy((uint8_t *)record + 0x10, &mobileOwned.original.width, sizeof current.width);
+        memcpy((uint8_t *)record + scene.recordWidth, &mobileOwned.original.width, sizeof current.width);
     if (current.height == mobileOwned.replacement.height)
-        memcpy((uint8_t *)record + 0x14, &mobileOwned.original.height, sizeof current.height);
+        memcpy((uint8_t *)record + scene.recordWidth + 4, &mobileOwned.original.height, sizeof current.height);
     mobile.publish();
     // In the unchanged scene, verify the game actually returns to the original scale.
     // A quality/output change instead uses that scene's current game-owned policy.
-    if (mobile.graphicsSettings() == mobile.target(mobileOwned.settings) &&
+    if (mobile.settings() == mobileOwned.settings &&
         mobile.width() == mobileOwned.replacement.width && mobile.height() == mobileOwned.replacement.height &&
-        mobile_selected_record(mobile.deviceSettings(), mobile.platform()) == record &&
+        mobile_selected_record(mobile.platform()) == record &&
         mobile_record(record, &current) && mobile_equal(current, mobileOwned.original)) {
         float restored = 0;
-        if (!mobile_scale(mobile.target(mobileOwned.settings), &restored) ||
+        if (!mobile_scale(mobileOwned.settings, &restored) ||
             !mobile_close(restored, mobileOwned.originalScale)) return NO;
     }
     mobileRestorations++;
@@ -402,12 +451,15 @@ static BOOL mobile_restore(void) {
     return YES;
 }
 
+static void mobile_log(MulgNativeSceneState state);
 MulgNativeSceneState mulg_mobile_preset_scene_probe(void) {
     MobileCandidate candidate;
-    return mobile_candidate(&candidate);
+    MulgNativeSceneState state = mobile_candidate(&candidate);
+    if (state != MulgNativeSceneReady) mobile_log(state);
+    return state;
 }
 
-MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
+static MulgNativeSceneState scene_update(BOOL enabled) {
     if (!enabled) {
         if (!mobile_restore()) { mobileReason = @"Scene-preset restoration is pending"; return MulgNativeSceneFailed; }
         mobileYielded = mobileFailed = NO; mobileConflicts = 0;
@@ -415,7 +467,12 @@ MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
         return MulgNativeSceneRestored;
     }
     if (mobileYielded) return MulgNativeSceneOverridden;
-    if (mobileFailed) return MulgNativeSceneFailed;
+    if (mobileFailed) {
+        // Restored already. The refusal may have been one loading screen: try again after ten checks.
+        if (mobileOwned.record && !mobile_restore()) return MulgNativeSceneFailed;
+        if (++mobileRetry < 10) return MulgNativeSceneFailed;
+        mobileFailed = NO; mobileRetry = 0;
+    }
     MobileCandidate candidate;
     MulgNativeSceneState availability = mobile_candidate(&candidate);
     if (availability != MulgNativeSceneReady) {
@@ -423,29 +480,31 @@ MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
         return availability;
     }
     if (mobileOwned.record) {
-        BOOL same = candidate.record == mobile.target(mobileOwned.record) &&
-            candidate.settings == mobile.target(mobileOwned.settings) &&
+        BOOL same = candidate.record == mobileOwned.record &&
+            candidate.settings == mobileOwned.settings &&
             mobile_equal(candidate.screen, mobileOwned.replacement);
         if (same && mobile_equal(candidate.size, mobileOwned.replacement) && mobile_close(candidate.scale, 1)) {
             mobileReason = @"The game publisher accepted native scene scale; GPU scene-size verification is pending";
+            // Only quick, repeated replacements are a fight over the scale.
+            if (++mobileSteady >= 5) mobileConflicts = 0;
             return MulgNativeSceneApplied;
         }
+        mobileSteady = 0;
         if (same && ++mobileConflicts >= 3) mobileYielded = YES;
         if (!mobile_restore()) return MulgNativeSceneFailed;
         if (mobileYielded) { mobileReason = @"The game repeatedly replaced the scene request; the original preset was restored"; return MulgNativeSceneOverridden; }
         availability = mobile_candidate(&candidate);
         if (availability != MulgNativeSceneReady) return availability;
     }
-    // A native output resize changes the publisher's denominator. Refresh its original
-    // preset once the managed screen actually reaches that size, before taking a snapshot.
-    if (mobileOutput.owned && mobileOutput.state == MulgNativeSceneApplied && !mobileOutput.sceneSynchronized &&
-        mobile_equal(candidate.screen, mobileOutput.applied)) {
+    // An output resize changes the publisher's denominator, whoever asked for it. Refresh the
+    // game's own scale once for each new screen size, before taking a snapshot.
+    if (!mobile_equal(candidate.screen, mobileSynchronized)) {
         mobile.publish();
-        if (mobile.graphicsSettings() != candidate.settings || !mobile_scale(candidate.settings, &candidate.scale)) {
+        if (mobile.settings() != candidate.settings || !mobile_scale(candidate.settings, &candidate.scale)) {
             mobileReason = @"The renderer changed while synchronizing its resolution policy";
             return MulgNativeSceneWaiting;
         }
-        mobileOutput.sceneSynchronized = YES;
+        mobileSynchronized = candidate.screen;
     }
     // Refuse an unexplained baseline. This mirrors RefreshMobileRenderScale's fit and clamp.
     float expected = fminf((float)candidate.size.width / candidate.screen.width,
@@ -456,30 +515,21 @@ MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
     expected = fminf(1, fmaxf(0.1f, expected));
     if (!mobile_close(expected, candidate.scale)) {
         mobileReason = @"The renderer scale does not match its scene preset; leaving it untouched";
+        mobileSynchronized = (MulgForcedSize){0, 0}; // Let the game publish once more before the next check.
         return MulgNativeSceneUnsupported;
     }
-    mobileOwned.record = mobile.retain(candidate.record);
-    mobileOwned.settings = mobile.retain(candidate.settings);
-    if (!mobileOwned.record || !mobileOwned.settings) {
-        mobile_release(); mobileReason = @"Could not retain the scene-preset owners"; return MulgNativeSceneFailed;
-    }
+    mobileOwned.record = candidate.record; mobileOwned.settings = candidate.settings;
     mobileOwned.original = candidate.size; mobileOwned.replacement = candidate.screen;
     mobileOwned.originalScale = candidate.scale;
-    void *record = mobile.target(mobileOwned.record);
-    MulgForcedSize retainedSize;
-    if (record != candidate.record || mobile.target(mobileOwned.settings) != candidate.settings ||
-        !mobile_record(record, &retainedSize) || !mobile_equal(retainedSize, candidate.size)) {
-        mobile_release(); mobileReason = @"The retained scene preset changed before publication";
-        return MulgNativeSceneFailed;
-    }
-    memcpy((uint8_t *)record + 0x10, &candidate.screen, sizeof candidate.screen);
+    void *record = candidate.record;
+    memcpy((uint8_t *)record + scene.recordWidth, &candidate.screen, sizeof candidate.screen);
     mobile.publish();
     float published = 0;
-    BOOL accepted = mobile.graphicsSettings() == mobile.target(mobileOwned.settings) &&
-        mobile_scale(mobile.target(mobileOwned.settings), &published) && mobile_close(published, 1);
+    BOOL accepted = mobile.settings() == mobileOwned.settings &&
+        mobile_scale(mobileOwned.settings, &published) && mobile_close(published, 1);
     mobileObservedScale = published;
     if (!accepted) {
-        mobileFailed = YES;
+        mobileFailed = YES; mobileRetry = 0;
         mobile_restore();
         mobileReason = @"The game did not accept native scene scale; restoration was requested";
         return MulgNativeSceneFailed;
@@ -489,8 +539,31 @@ MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
     return MulgNativeSceneApplied;
 }
 
+/// One line in the system log when the scene's size changes state, so "is it really 4K" has an answer.
+static void mobile_log(MulgNativeSceneState state) {
+    static MulgNativeSceneState loggedState = (MulgNativeSceneState)-1;
+    static NSString *loggedReason;
+    static MulgForcedSize loggedScreen;
+    if (!mobileSupported || (state == loggedState && mobile_equal(mobileObservedScreen, loggedScreen)
+                             && [mobileReason isEqualToString:loggedReason])) return;
+    loggedState = state; loggedReason = mobileReason; loggedScreen = mobileObservedScreen;
+    float scale = mobileObservedScale;
+    os_log(os_log_create("io.mulg", "graphics"),
+           "Unity 3D scene: %dx%d of %dx%d (scale %.2f): %{public}@", (int)lroundf(mobileObservedScreen.width * scale),
+           (int)lroundf(mobileObservedScreen.height * scale), mobileObservedScreen.width, mobileObservedScreen.height,
+           scale, state == MulgNativeSceneApplied ? @"at the picked size" : mobileReason);
+}
+MulgNativeSceneState mulg_mobile_preset_scene_update(BOOL enabled) {
+    MulgNativeSceneState state = scene_update(enabled);
+    mobile_log(state);
+    return state;
+}
+
 NSDictionary *mulg_mobile_preset_scene_report(void) {
+    NSString *discovery = mobileSupported ? @"found" : !mobileResolved ? @"searching"
+        : searchResult == SceneSearchAmbiguous ? @"ambiguous" : @"not found";
     return @{@"adapter": @"unityMobileScenePreset", @"reason": mobileReason,
+        @"discovery": discovery, @"publisherAddress": mobileSupported ? [NSString stringWithFormat:@"0x%llx", scene.publish] : @"",
         @"ownsEngineValues": @(mulg_mobile_preset_scene_owns_values()),
         @"nativeSceneVerified": @NO, @"publishedScale": @(mobileObservedScale),
         @"scaleBefore": @(mobileOwned.originalScale),

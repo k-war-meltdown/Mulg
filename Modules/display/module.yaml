@@ -2,7 +2,7 @@
 id: display
 kind: display
 runs_in: game
-summary: Generic ARM64 stripped-IL2CPP frame-rate resolution with paired cached-wrapper validation; ABI-checked screen and frame-rate hooks with safe partial failure, reversible live rates, independent HDR display updates, locked screen-scoped resize geometry and game-only fixed-pixel render reporting independent of UIKit window points and consistent renderer FPS ceilings
+summary: Generic ARM64 stripped-IL2CPP frame-rate resolution with paired cached-wrapper validation; ABI-checked screen and frame-rate hooks with safe partial failure, reversible live rates on display links from the class, the screen and the window scene, independent HDR display updates, locked screen-scoped resize geometry and game-only fixed-pixel render reporting independent of UIKit window points and consistent renderer FPS ceilings
 status: stable
 default: 'on'
 depends_on:

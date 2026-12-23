@@ -235,9 +235,9 @@ public final class GraphicsModule: GameModule {
         mulg_graphics_set_diagnostics_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics)
         mulg_graphics_set_scene_trace_enabled(!coreOnly && settings.mulg.diagnostics.debugGraphics
             && settings.mulg.graphics.nativeSceneResolution)
-        mulg_graphics_set_render_height(!unrealFixed && settings.mulg.display.retina ? Int32(settings.targetRenderHeight ?? 0) : 0)
+        mulg_graphics_set_render_height(!unrealFixed && settings.usesPixelDensity ? Int32(settings.targetRenderHeight ?? 0) : 0)
         // Retina off (display.retina) renders one pixel per point, so the full-resolution guard must not raise it.
-        mulg_graphics_set_full_resolution(!coreOnly && settings.mulg.graphics.fullResolution && settings.mulg.display.retina)
+        mulg_graphics_set_full_resolution(!coreOnly && settings.mulg.graphics.fullResolution && settings.usesPixelDensity)
         // Frame-rate unlock (display.uncapFrameRate, on with "This display" too): present minimums of
         // 1/60 or 1/30 s shorten to the unlock target's frame time.
         let unlocked = settings.mulg.display.uncapFrameRate || ResolutionMode(setting: settings.resolution) == .display
@@ -725,7 +725,7 @@ public enum FrameLimiter {
 extension GraphicsModule {
     /// A negative height selects one pixel per point and follows the view through resizing.
     nonisolated static func renderSurfaceHeight(_ settings: GameSettings) -> Int32 {
-        settings.mulg.display.retina ? Int32(settings.targetRenderHeight ?? 0) : -1
+        settings.usesPixelDensity ? Int32(settings.targetRenderHeight ?? 0) : -1
     }
 
     /// The render view's scale for the selected resolution, and the engine told about it.
@@ -759,6 +759,15 @@ extension GraphicsModule {
         return (Int(width), Int(height.rounded(.down)))
     }
 
+    /// The target of the player's settings. With Retina off, modes without a picked pixel size draw one
+    /// pixel per point.
+    nonisolated static func forcedTarget(_ settings: GameSettings, points: CGSize,
+                                         screenScale: CGFloat) -> (width: Int, height: Int)? {
+        let dense = settings.usesPixelDensity
+        return forcedTarget(points: points, renderHeight: dense ? settings.targetRenderHeight : nil,
+                            scale: dense ? screenScale : 1, fixedSize: dense ? settings.fixedRenderSize : nil)
+    }
+
     /// Keeps the game at the target, or gives it back its own size when the setting is off.
     func applyForcedResolution(_ settings: GameSettings) {
         guard !unrealFixed, !closing else { return }
@@ -769,12 +778,8 @@ extension GraphicsModule {
         var target: (width: Int, height: Int)?
         if let layer = GameViewport.shared.layer ?? mainLayer {
             let view = layer.delegate as? UIView
-            let scale = !settings.mulg.display.retina ? 1
-                : max(view?.contentScaleFactor ?? layer.contentsScale, view?.window?.screen.nativeScale ?? 0)
-            target = Self.forcedTarget(points: layer.bounds.size,
-                                       renderHeight: settings.mulg.display.retina ? settings.targetRenderHeight : nil,
-                                       scale: scale,
-                                       fixedSize: settings.mulg.display.retina ? settings.fixedRenderSize : nil)
+            target = Self.forcedTarget(settings, points: layer.bounds.size,
+                screenScale: max(view?.contentScaleFactor ?? layer.contentsScale, view?.window?.screen.nativeScale ?? 0))
         }
         // Mid-resize the size is not final; the end of the resize applies it.
         if enabled && (resizing || target == nil) { return }
@@ -783,7 +788,7 @@ extension GraphicsModule {
         mulg_graphics_set_forced_resolution(enabled, Int32(target?.width ?? 0), Int32(target?.height ?? 0))
         // The view scale is applied before the engine request. Reconcile a
         // fixed-width change even when its height and UIKit bounds stayed put.
-        if settings.fixedRenderSize != nil && settings.mulg.display.retina &&
+        if settings.fixedRenderSize != nil && settings.usesPixelDensity &&
             (wasForced != enabled || previous.width != Int32(target?.width ?? 0) || previous.height != Int32(target?.height ?? 0)) {
             mulg_graphics_request_unity_surface_rebuild()
         }

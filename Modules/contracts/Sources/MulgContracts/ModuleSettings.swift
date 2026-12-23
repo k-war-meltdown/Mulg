@@ -590,6 +590,12 @@ public struct DiagnosticsSettings: Codable, Sendable, Equatable {
     /// The game's console (stdout, stderr) and every os_log and NSLog message of its process.
     public var debugGameLog: Bool = false
 
+    /// The player asked Mulg to record something about this game. While false, no play data is written.
+    public var recordsPlay: Bool {
+        performanceOverlay || measureInputLatency || hudLogging || crashReports || debugger
+            || debugCPU || debugGraphics || debugShaders || debugGameLog
+    }
+
     /// A crash writes a report: asked for directly, or by the debugger's CPU category.
     public var writesCrashReports: Bool { crashReports || (debugger && debugCPU) }
 

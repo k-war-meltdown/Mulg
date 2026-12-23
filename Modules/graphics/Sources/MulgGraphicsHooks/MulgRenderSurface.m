@@ -97,7 +97,37 @@ static CGSize unity_surface_points(UIView *view) {
 // explicit resize. Keep those notifications consistent with the same target.
 static IMP previousUnityUpdate;
 static unsigned correctedUpdates;
+
+static BOOL view_method(UIView *view, SEL selector, const char *result, const char *argument, NSUInteger count) {
+    NSMethodSignature *signature = [view methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != count + 2 || strcmp(signature.methodReturnType, result)) return NO;
+    for (NSUInteger i = 0; i < count; i++) if (strcmp([signature getArgumentTypeAtIndex:i + 2], argument)) return NO;
+    return YES;
+}
+
+// Unity's view starts upright and turns only with the device. On a Mac nothing turns, and the engine
+// keeps every landscape size on its side (2160x3840 for 4K). Turn the view with its own rotation
+// methods, before it reports a size, to the shape the player picked.
+static void unity_match_orientation(UIView *view) {
+    if (!mulg_graphics_forced_resolution_enabled()) return;
+    MulgForcedSize target = mulg_graphics_forced_target();
+    if (target.width < 32 || target.height < 32 || target.width == target.height) return;
+    SEL content = NSSelectorFromString(@"contentOrientation"), did = NSSelectorFromString(@"didRotate");
+    SEL will = NSSelectorFromString(@"willRotateToOrientation:fromOrientation:");
+    if (!view_method(view, content, @encode(int), NULL, 0) || !view_method(view, did, @encode(void), NULL, 0) ||
+        !view_method(view, will, @encode(void), @encode(NSInteger), 2)) return;
+    // Unity's ScreenOrientation: 1 and 2 are upright, 3 and 4 landscape.
+    int current = ((int (*)(id, SEL))objc_msgSend)(view, content);
+    BOOL landscape = target.width > target.height;
+    if (current < 1 || current > 4 || (current >= 3) == landscape) return;
+    // From "unknown", the view takes the new orientation as it is.
+    ((void (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)(view, will,
+        landscape ? UIInterfaceOrientationLandscapeRight : UIInterfaceOrientationPortrait, UIInterfaceOrientationUnknown);
+    ((void (*)(id, SEL))objc_msgSend)(view, did);
+}
+
 static void unity_update_size(UIView *view, SEL selector, CGSize size) {
+    if (NSThread.isMainThread && view == renderView) unity_match_orientation(view);
     if (NSThread.isMainThread && view == renderView && CGSizeEqualToSize(size, view.bounds.size)) {
         CGSize corrected = unity_surface_points(view);
         if (!CGSizeEqualToSize(size, corrected)) {

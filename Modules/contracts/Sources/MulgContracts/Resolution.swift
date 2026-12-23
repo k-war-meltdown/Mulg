@@ -42,6 +42,9 @@ public enum ResolutionMode: Int, Sendable, CaseIterable {
         }
     }
 
+    /// The player picked a size in pixels. The game renders at exactly that, on every screen and window.
+    public var namesPixelSize: Bool { renderHeight != nil }
+
     /// The scale a mode draws at whatever `customScaler` says; nil when the setting decides.
     public var fixedScale: Double? {
         switch self {
@@ -146,17 +149,21 @@ extension GameSettings {
         }
     }
 
+    /// Whether the game draws more than one pixel per point. Retina decides that for modes that follow a
+    /// screen or window; a picked pixel size (1080p to 5K) always counts, whatever Retina says.
+    public var usesPixelDensity: Bool {
+        mulg.display.retina || ResolutionMode(setting: resolution).namesPixelSize
+    }
+
     /// The exact render size in pixels of the fixed resolutions (iPad screen, 4K, 5K, this display).
     /// The game window keeps this shape, so the game always renders exactly this many pixels.
     public var fixedRenderSize: (width: Int, height: Int)? {
-        if !mulg.display.retina {
+        if !usesPixelDensity {
             // Retina off (display.retina): one pixel per point, like a non-Retina iPad of the same size.
             switch ResolutionMode(setting: resolution) {
             case .matchDevice:
                 let device = DeviceScreen.forDevice(iosDeviceModel)
                 return (Int(device.pointWidth.rounded()), Int(device.pointHeight.rounded()))
-            case .native4K: return (1920, 1080)
-            case .native5K: return (2560, 1440)
             case .display:
                 guard let width = Self.renderPixels(points: windowWidth, scale: 1),
                       let height = Self.renderPixels(points: windowHeight, scale: 1) else { return nil }
@@ -186,7 +193,7 @@ extension GameSettings {
         if mulg.graphics.menuCompatibility { return nil }
         // At 1x the pixel height follows the actual view bounds, including after a resize.
         // A saved launch height would instead change the scale when the window changes size.
-        if !mulg.display.retina { return nil }
+        if !usesPixelDensity { return nil }
         if let height = fixedRenderSize?.height ?? ResolutionMode(setting: resolution).renderHeight { return height }
         guard ResolutionMode(setting: resolution) == .custom else { return nil }
         let scale = customScaler.isFinite && customScaler > 0 ? customScaler : 1
