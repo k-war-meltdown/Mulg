@@ -1329,9 +1329,6 @@ static void reap_abandoned_presents(void) {
 }
 
 static void hold_present(id buffer, MulgBufferPresent *request) {
-    BOOL stored = NO;
-    __strong MulgBufferPresent *orphans[kPresentSlots];
-    int orphaned = 0;
     os_unfair_lock_lock(&present_slots_lock);
     request.order = ++present_next_order;
     // The usual UE render loop has one present between two commits. With
@@ -1348,6 +1345,10 @@ static void hold_present(id buffer, MulgBufferPresent *request) {
         os_unfair_lock_unlock(&present_slots_lock);
         return;
     }
+    // Keep ARC initialization and cleanup of the scratch array off the single-present path.
+    BOOL stored = NO;
+    __strong MulgBufferPresent *orphans[kPresentSlots];
+    int orphaned = 0;
     for (int i = 0; i < kPresentSlots; i++) {
         // Empty slots have no weak owner. Avoid a runtime weak load for every
         // spare slot on every frame, but still reap all abandoned requests.
@@ -1396,9 +1397,6 @@ static NSArray<MulgBufferPresent *> *take_presents(id buffer, MulgBufferPresent 
     // Otherwise a negative bitmap lookup avoids locking for unrelated commits.
     if (atomic_load_explicit(&overflow_presents, memory_order_acquire) == 0 &&
         !(atomic_load_explicit(&present_slot_mask, memory_order_acquire) & present_address_bit(key))) return nil;
-    __strong MulgBufferPresent *found[kPresentSlots];
-    uint64_t order[kPresentSlots];
-    int count = 0;
     os_unfair_lock_lock(&present_slots_lock);
     // Never trust the raw address alone. A game can drop a buffer and the
     // driver can reuse its address before the next drawable acquisition.
@@ -1413,6 +1411,9 @@ static NSArray<MulgBufferPresent *> *take_presents(id buffer, MulgBufferPresent 
         os_unfair_lock_unlock(&present_slots_lock);
         return nil;
     }
+    __strong MulgBufferPresent *found[kPresentSlots];
+    uint64_t order[kPresentSlots];
+    int count = 0;
     for (int i = 0; i < kPresentSlots; i++) {
         if (present_slot_addresses[i] != key) continue;
         if (present_slot_buffers[i] != buffer) continue;
